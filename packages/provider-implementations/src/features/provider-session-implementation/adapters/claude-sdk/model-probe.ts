@@ -49,11 +49,19 @@ function assistantText(value: Record<string, unknown>, expected: string, session
   }
   return text;
 }
+/** The SDK keys one-million usage as `<model>[1m]`; any other extra or missing key stays a refusal. */
+function usageKey(usage: Record<string, unknown>, expected: string, oneMillion: boolean): string | undefined {
+  if (Object.hasOwn(usage, expected)) return expected;
+  const suffixed = `${expected}[1m]`;
+  return oneMillion && Object.hasOwn(usage, suffixed) ? suffixed : undefined;
+}
+
 function successfulResult(value: Record<string, unknown>, expected: string, session: string, oneMillion: boolean): boolean {
   const usage = record(value.modelUsage);
-  const modelUsage = record(usage[expected]);
+  const key = usageKey(usage, expected, oneMillion);
+  const modelUsage = record(key === undefined ? undefined : usage[key]);
   return value.session_id === session && value.subtype === 'success' && value.is_error === false &&
-    Object.keys(usage).length === 1 && Object.hasOwn(usage, expected) &&
+    Object.keys(usage).length === 1 && key !== undefined &&
     typeof modelUsage.outputTokens === 'number' && Number.isSafeInteger(modelUsage.outputTokens) && modelUsage.outputTokens > 0 &&
     (!oneMillion || (typeof modelUsage.contextWindow === 'number' && modelUsage.contextWindow >= 1000000));
 }

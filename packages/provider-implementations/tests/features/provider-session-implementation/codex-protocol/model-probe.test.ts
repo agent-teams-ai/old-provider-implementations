@@ -231,6 +231,35 @@ test('started text and diagnostics without completed nonempty text never prove i
     await s.finish(''); assert.equal(await pending, false)
   }
 })
+// Real Codex 0.162.0 sends more than the witnessed list (user hooks, MCP startup, account facts, reasoning items). Those
+// carry no output, tool or command authority, so unknown notifications of this thread no longer erase a completed inference.
+const informationalFrames = [
+  { method: 'account/updated', params: { authMode: 'chatgpt', planType: 'pro' } },
+  { method: 'mcpServer/startupStatus/updated', params: { threadId: 'TEST-thread', name: 'TEST-server', status: 'failed', error: 'TEST', failureReason: null } },
+  { method: 'hook/started', params: { threadId: 'TEST-thread', turnId: 'turn-1', run: { id: 'TEST-hook', eventName: 'userPromptSubmit', status: 'running' } } },
+  { method: 'hook/completed', params: { threadId: 'TEST-thread', turnId: 'turn-1', run: { id: 'TEST-hook', eventName: 'userPromptSubmit', status: 'completed' } } },
+  { method: 'TEST/newNativeNotice', params: { anything: true } },
+  { method: 'item/started', params: { threadId: 'TEST-thread', turnId: 'turn-1', startedAtMs: 1, item: { id: 'TEST-reasoning', type: 'reasoning', summary: [], content: [] } } },
+  { method: 'item/completed', params: { threadId: 'TEST-thread', turnId: 'turn-1', completedAtMs: 2, item: { id: 'TEST-reasoning', type: 'reasoning', summary: [], content: [] } } },
+]
+test('informational native notifications of this thread and turn do not erase completed inference', async t => {
+  const s = await setup(t), pending = probeCodexModel(s.config); await s.started()
+  for (const frame of informationalFrames) await s.native.command({ kind: 'notify', ...frame })
+  await s.finish(); assert.equal(await pending, true); assert.deepEqual(s.counts(), { launches: 1, disposals: 1 })
+})
+test('an unknown method cannot smuggle an item, a foreign thread or turn, or a tool item past the probe', async t => {
+  const refused = [
+    { method: 'TEST/unknown', params: { threadId: 'TEST-thread', turnId: 'turn-1', item: { id: 'TEST-x', type: 'agentMessage', text: 'OK' } } },
+    { method: 'hook/started', params: { threadId: 'foreign', turnId: 'turn-1', run: {} } },
+    { method: 'hook/started', params: { threadId: 'TEST-thread', turnId: 'foreign', run: {} } },
+    { method: 'item/started', params: { threadId: 'TEST-thread', turnId: 'turn-1', item: { id: 'TEST-tool', type: 'mcpToolCall' } } },
+  ]
+  for (const frame of refused) {
+    const s = await setup(t), pending = probeCodexModel(s.config); await s.started()
+    await s.native.command({ kind: 'notify', ...frame })
+    await s.finish(); assert.equal(await pending, false, JSON.stringify(frame))
+  }
+})
 test('malformed or foreign metadata, unknown notifications and metadata-looking requests remain refused', async t => {
   const frames: Array<{ method: string; params: Record<string, unknown>; closesConnection?: true }> = [
     { method: 'warning', params: { threadId: 'foreign', message: 'TEST' } },
@@ -247,7 +276,9 @@ test('malformed or foreign metadata, unknown notifications and metadata-looking 
     { method: 'thread/status/changed', params: { threadId: 'TEST-thread', status: { type: ['idle'] } } },
     { method: 'remoteControl/status/changed', params: { status: ['disabled'], serverName: 'TEST', installationId: 'TEST', environmentId: null }, closesConnection: true },
     { method: 'account/rateLimits/updated', params: { rateLimits: { ...rates, rateLimitReachedType: ['rate_limit_reached'] } } },
-    { method: 'TEST/unknown', params: {} },
+    { method: 'TEST/unknown', params: { threadId: 'foreign' } },
+    { method: 'TEST/unknown', params: { threadId: 'TEST-thread', turnId: 'foreign' } },
+    { method: 'TEST unknown', params: {} },
   ]
   for (const { closesConnection, ...frame } of frames) {
     const s = await setup(t)
