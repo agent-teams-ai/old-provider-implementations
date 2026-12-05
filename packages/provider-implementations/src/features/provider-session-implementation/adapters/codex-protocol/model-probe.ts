@@ -19,6 +19,8 @@ function probeLifecycle(event: CodexAppServerEvent): boolean {
   if (!params || !item || string(item.id) === null ||
     !event.threadId || !event.turnId || params.threadId !== event.threadId || params.turnId !== event.turnId) {return false}
   if (item.type === 'agentMessage') {return rawType === 'item/started' && typeof item.text === 'string'}
+  // Model reasoning is not output, tool or command authority.
+  if (item.type === 'reasoning') {return true}
   if (item.type !== 'userMessage' || !Array.isArray(item.content) || item.content.length !== 1) {return false}
   const content = record(item.content[0])
   return content?.type === 'text' && content.text === probePrompt &&
@@ -62,21 +64,37 @@ function probeMetadata(event: CodexAppServerEvent): MetadataScope | undefined {
   }
   return undefined
 }
-type Fact = { threadId?: string; turnId?: string; type: string; text?: string; lifecycle: boolean; metadata: MetadataScope | undefined }
+// Methods whose exact shape is checked by probeMetadata; a malformed one is never informational.
+const strictMethods = new Set(['warning', 'thread/status/changed', 'remoteControl/status/changed', 'account/rateLimits/updated'])
+/**
+ * Any other notification is informational (hooks, MCP startup, account facts, new native metadata). It carries no output, tool
+ * or command authority; items are checked above and server requests are rejected separately. It only has to stay inside this probe's thread.
+ */
+function probeInformational(event: CodexAppServerEvent): boolean {
+  if (event.event.type !== 'unsupported_raw_event') {return false}
+  const { rawType, payload } = event.event, params = record(payload)
+  if (!params || typeof rawType !== 'string' || strictMethods.has(rawType) || rawType.startsWith('item/') ||
+    !/^[A-Za-z][A-Za-z0-9]*(\/[A-Za-z][A-Za-z0-9]*){0,3}$/.test(rawType)) {return false}
+  // Items are only evidence through item/* and never through an unknown method.
+  if (Object.hasOwn(params, 'item')) {return false}
+  const named = params.threadId
+  return named === undefined || named === null || (typeof named === 'string' && named === event.threadId)
+}
+type Fact = { threadId?: string; turnId?: string; type: string; text?: string; lifecycle: boolean; metadata: MetadataScope | undefined; informational: boolean }
 const allowed = new Set(['thread_started', 'turn_started', 'assistant_text', 'usage_updated', 'turn_completed', 'turn_failed', 'turn_interrupted'])
 function observations() {
   const facts: Fact[] = []; let bytes = 0; let invalid = false
   return {
     onEvent(event: CodexAppServerEvent): void {
       bytes += Buffer.byteLength(JSON.stringify(event))
-      const lifecycle = probeLifecycle(event), metadata = probeMetadata(event)
-      if (!allowed.has(event.event.type) && !lifecycle && metadata === undefined) {invalid = true}
+      const lifecycle = probeLifecycle(event), metadata = probeMetadata(event), informational = probeInformational(event)
+      if (!allowed.has(event.event.type) && !lifecycle && metadata === undefined && !informational) {invalid = true}
       if (facts.length >= 256 || bytes > 512 * 1024) {invalid = true; return}
       facts.push({ ...(event.threadId !== undefined && event.threadId.length > 0 ? { threadId: event.threadId } : {}), ...(event.turnId !== undefined && event.turnId.length > 0 ? { turnId: event.turnId } : {}),
-        type: event.event.type, lifecycle, metadata, ...(event.event.type === 'assistant_text' ? { text: event.event.text } : {}) })
+        type: event.event.type, lifecycle, metadata, informational, ...(event.event.type === 'assistant_text' ? { text: event.event.text } : {}) })
     },
     reject(): void { invalid = true },
-    valid(ref: CodexTurnRef): boolean { return !invalid && facts.every(fact => (!fact.lifecycle || (fact.threadId === ref.threadId && fact.turnId === ref.turnId)) && (fact.metadata !== 'thread' || fact.threadId === ref.threadId)) && facts.some(fact => fact.threadId === ref.threadId && fact.turnId === ref.turnId && fact.type === 'assistant_text' && fact.text !== undefined && fact.text.trim().length > 0) },
+    valid(ref: CodexTurnRef): boolean { return !invalid && facts.every(fact => (!fact.lifecycle || (fact.threadId === ref.threadId && fact.turnId === ref.turnId)) && (fact.metadata !== 'thread' || fact.threadId === ref.threadId) && (!fact.informational || ((fact.threadId === undefined || fact.threadId === ref.threadId) && (fact.turnId === undefined || fact.turnId === ref.turnId)))) && facts.some(fact => fact.threadId === ref.threadId && fact.turnId === ref.turnId && fact.type === 'assistant_text' && fact.text !== undefined && fact.text.trim().length > 0) },
   }
 }
 function readPort(value: unknown): value is CodexAppServerTransport['read'] { return typeof value === 'function' }
