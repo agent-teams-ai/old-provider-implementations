@@ -95,6 +95,24 @@ test('deadline seals a late input and failed SDK cleanup cannot publish success'
   await assert.rejects(probeClaudeModel(config(), undefined, closing.boundary), { message: 'claude.probe.cleanup-unconfirmed' });
 });
 
+test('one-million usage may be keyed with the [1m] suffix, only for a one-million selection and only as the single key', async () => {
+  const keyed = (key: string, extra: Record<string, unknown> = {}) => {
+    const fixture = new Fixture();
+    fixture.messages = session => {
+      const rows = frames(session);
+      rows[2] = { ...rows[2], modelUsage: { [key]: { outputTokens: 1, contextWindow: 1000000 }, ...extra } };
+      return rows;
+    };
+    return fixture;
+  };
+  assert.equal(await probeClaudeModel({ ...config(), model: 'opus[1m]' }, undefined, keyed('TEST-wire-model[1m]').boundary), true);
+  assert.equal(await probeClaudeModel({ ...config(), context: 'one-million' }, undefined, keyed('TEST-wire-model[1m]').boundary), true);
+  // A plain selection never accepts the suffixed key, and a second model in the usage record still refuses.
+  assert.equal(await probeClaudeModel({ ...config() }, undefined, keyed('TEST-wire-model[1m]').boundary), false);
+  assert.equal(await probeClaudeModel({ ...config(), model: 'opus[1m]' }, undefined,
+    keyed('TEST-wire-model[1m]', { 'TEST-other-model': { outputTokens: 1, contextWindow: 200000 } }).boundary), false);
+});
+
 test('explicit one-million suffix is preserved and requires matching native context evidence', async () => {
   const small = new Fixture();
   assert.equal(await probeClaudeModel({ ...config(), model: 'opus[1m]' }, undefined, small.boundary), false);
