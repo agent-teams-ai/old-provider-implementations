@@ -14,7 +14,11 @@ unsupported capabilities before constructing the SDK, and rejects mismatching
 runtime session/configuration revisions. Checkpoint absence never selects latest
 or starts a fresh session. Native account/workspace/configuration compatibility
 and session existence are checked by the reviewed algorithm; checkpoint bytes
-never enter runtime caller snapshots. The runtime owns durable session/generation,
+never enter runtime caller snapshots. `restoreSelection` lets a Host resume a
+conversation after changing its model or effort: it carries the earlier model,
+effort, configuration revision and attachment policy, and the checkpoint must match
+the current configuration under exactly those values. Everything else stays strict,
+and the native process only ever receives the new selection. The runtime owns durable session/generation,
 input/operation identity, admission, deadlines, authorization and recovery.
 
 Finite Host-owned runs can select sessionPersistence: 'ephemeral' in their

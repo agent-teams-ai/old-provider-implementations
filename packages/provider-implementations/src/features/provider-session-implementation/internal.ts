@@ -99,3 +99,4 @@ export { codexMcpPolicyArgs, captureCodexMcpPolicy } from './adapters/codex-prot
 export type { CodexMcpPolicy, CodexSelectedMcpServers } from './adapters/codex-protocol/mcp-policy.ts'
 
 export { captureCodexConfiguredMcpCatalog } from './adapters/codex-protocol/mcp-catalog.ts'
+export type { RestoreSelection } from './adapters/provider-session-io/restore-selection.ts';

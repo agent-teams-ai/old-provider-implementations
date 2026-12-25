@@ -13,6 +13,8 @@ import type { ClaudeCapturePort } from './capture.ts';
 import { attachmentCompatibility, snapshotAttachmentPort } from '../provider-session-io/attachments.ts';
 import type { AttachmentPort } from '../provider-session-io/attachments.ts';
 import type { ClaudeCommandDescription } from './commands.ts';
+import { captureRestoreSelection, restoredAttachments } from '../provider-session-io/restore-selection.ts';
+import type { RestoreSelection } from '../provider-session-io/restore-selection.ts';
 export const SDK_REVISION = '0.3.305';
 type ClaudeCloseObservation = Readonly<
   { stage: 'custody'; outcome: 'confirmed' | 'unconfirmed' | 'error' } |
@@ -46,6 +48,8 @@ export type ClaudeConfig = {
     /** model-default preserves the Host-selected model, including its [1m] suffix. */
     context?: 'model-default' | 'one-million';
   };
+  /** Earlier model/effort this conversation may be resumed from; never sent to the native process. */
+  restoreSelection?: RestoreSelection<NonNullable<Options['effort']>>;
   subagents?: ClaudeSubagentPort;
   nativeTools: string[];
   autoAllowedTools: string[];
@@ -72,6 +76,7 @@ export type ClaudeConfig = {
     confirmStopped: () => Promise<boolean>;
   };
 };
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 export type Checkpoint = { version: 1; engine: string; nativeSession: string; compatibility: string };
 export function compatibility(config: ClaudeConfig): string {
   const { cwd, accountBinding, configRevision, model, trustedBinding, nativeTools, autoAllowedTools, requiredTools } = config;
@@ -87,12 +92,21 @@ export function compatibility(config: ClaudeConfig): string {
     ...(config.configNamespace ? { configNamespace: config.configNamespace, home: config.environment.HOME,
       configDirectory: config.environment.CLAUDE_CONFIG_DIR } : {}) })).digest('hex');
 }
+/** Digest of this exact configuration under the Host-proven earlier selection, if one was supplied. */
+export function restoreCompatibility(config: ClaudeConfig): string | undefined {
+  const selection = config.restoreSelection;
+  if (!selection) { return undefined; }
+  const { effort: _effort, ...nativeOptions } = config.nativeOptions ?? {};
+  return compatibility({ ...config, configRevision: selection.configRevision, model: selection.model,
+    ...restoredAttachments(config.attachments, selection),
+    ...(config.nativeOptions ? { nativeOptions: { ...nativeOptions, ...(selection.effort === undefined ? {} : { effort: selection.effort }) } } : {}) });
+}
 export function validConfig(c: ClaudeConfig): boolean {
   return !!(c.sessionRef && c.trustedBinding && c.accountBinding && c.configRevision && c.model && isNativeAbsolutePath(c.cwd) &&
     (c.executablePath === undefined || isNativeAbsolutePath(c.executablePath)) &&
     nonempty(c.environment.HOME) && nonempty(c.environment.PATH) &&
     validNamespace(c) && (c.sessionPersistence === undefined || c.sessionPersistence === 'ephemeral') &&
-    validNativeOptions(c.nativeOptions) &&
+    validNativeOptions(c.nativeOptions) && validRestoreSelection(c) &&
     Object.values(c.limits).every((v) => Number.isSafeInteger(v) && v > 0) &&
     !Object.keys(c.environment).some((key) => /^(CLAUDE_CODE_TEAM|CLAUDE_TEAM|CLAUDE_AGENT_TEAMS|CLAUDE_CODE_RESUME|CLAUDE_CODE_CONTINUE)/.test(key)) &&
     validTools(c) && validDisallowedTools(c.disallowedTools) &&
@@ -132,6 +146,7 @@ export function snapshotConfig(c: ClaudeConfig): ClaudeConfig {
     ...(c.capture ? { capture: Object.freeze({ observe: c.capture.observe, ...(c.capture.observeBatch ? { observeBatch: c.capture.observeBatch } : {}), ...(c.capture.observeBackground ? { observeBackground: c.capture.observeBackground } : {}) }) } : {}),
     ...(c.attachments !== undefined ? { attachments: snapshotAttachmentPort(c.attachments)! } : {}),
     ...(c.nativeOptions ? { nativeOptions: structuredClone(c.nativeOptions) } : {}),
+    ...(c.restoreSelection ? { restoreSelection: captureRestoreSelection(c.restoreSelection, c.attachments)! } : {}),
     ...(c.disallowedTools !== undefined ? { disallowedTools: Object.freeze([...c.disallowedTools]) } : {}),
     ...(c.promptSuggestions ? { promptSuggestions: Object.freeze({ eligible: c.promptSuggestions.eligible.bind(c.promptSuggestions), offer: c.promptSuggestions.offer.bind(c.promptSuggestions) }) } : {}),
     autoAllowedTools: [...c.autoAllowedTools], requiredTools: structuredClone(c.requiredTools),
@@ -169,11 +184,17 @@ function validNativeOptions(value: unknown): boolean {
   return validPermissionOptions(n) &&
     (n.settingSources === undefined || (Array.isArray(n.settingSources) && n.settingSources.every((source: unknown) => listed(source, ['user', 'project', 'local'])))) &&
     validInstructions(n.projectInstructions) &&
-    (n.effort === undefined || listed(n.effort, ['low', 'medium', 'high', 'xhigh', 'max'])) &&
+    (n.effort === undefined || listed(n.effort, efforts)) &&
     (n.fastMode === undefined || typeof n.fastMode === 'boolean') &&
     (n.context === undefined || listed(n.context, ['model-default', 'one-million']));
 }
 
+function validRestoreSelection(c: ClaudeConfig): boolean {
+  const selection = c.restoreSelection;
+  // An earlier effort lives in nativeOptions, so it cannot be compared without them.
+  return selection === undefined || (captureRestoreSelection(selection, c.attachments) !== undefined &&
+    (selection.effort === undefined || (c.nativeOptions !== undefined && listed(selection.effort, efforts))));
+}
 function validPermissionOptions(n: Record<string, unknown>): boolean {
   return (n.permissionMode === undefined || listed(n.permissionMode, ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])) &&
     (n.allowDangerouslySkipPermissions === undefined || typeof n.allowDangerouslySkipPermissions === 'boolean') &&

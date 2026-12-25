@@ -33,3 +33,4 @@ export type { CodexMcpCatalogConfig, CodexMcpCatalogConnection, CodexMcpCatalogL
 export { captureCodexConfiguredMcpCatalog } from './features/provider-session-implementation/internal.ts'
 
 export { captureCodexMcpPolicy } from './features/provider-session-implementation/internal.ts'
+export type { RestoreSelection } from './features/provider-session-implementation/internal.ts';

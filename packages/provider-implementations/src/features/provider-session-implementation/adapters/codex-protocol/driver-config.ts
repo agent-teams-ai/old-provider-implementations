@@ -10,6 +10,8 @@ import type { CodexInitializeParams } from './app-server.ts'
 import type { CodexAppServerTransport, CodexRpcLimits } from './rpc-types.ts'
 import { attachmentCompatibility, snapshotAttachmentPort } from '../provider-session-io/attachments.ts'
 import type { AttachmentPort } from '../provider-session-io/attachments.ts'
+import { captureRestoreSelection, restoredAttachments } from '../provider-session-io/restore-selection.ts'
+import type { RestoreSelection } from '../provider-session-io/restore-selection.ts'
 import { captureRequiredMcpTools } from './mcp-status.ts'
 import type { RequiredMcpTools } from './mcp-status.ts'
 
@@ -25,6 +27,8 @@ export type CodexDriverConfig = {
   readonly threadParams: Readonly<Record<string, unknown>>
   readonly turnParams?: Readonly<Record<string, unknown>>
   readonly attachments?: AttachmentPort
+  /** Earlier threadParams.model/turnParams.effort this thread may be resumed from; never sent to the app-server. */
+  readonly restoreSelection?: RestoreSelection
   /** Optional bounded input-window observations; never tool authorization. */
   readonly capture?: CodexInputWindowPort
   /** Required native raw server/tool names, checked against this client's selected thread before work. */
@@ -91,10 +95,13 @@ export function captureDriverConfig(config: CodexDriverConfig, request: OpenConf
   const requiredMcpTools = config.requiredMcpTools === undefined ? undefined : captureRequiredMcpTools(config.requiredMcpTools)
   if (runtimeMcpServer !== undefined && !validRuntimeMcpServer(runtimeMcpServer, mcpPolicy, requiredMcpTools)) { throw new Error('codex.driver.invalid-config') }
   const capture = snapshotInputWindowPort(suppliedCapture)
+  const restoreSelection = config.restoreSelection === undefined ? undefined : captureRestoreSelection(config.restoreSelection, config.attachments)
+  if (config.restoreSelection !== undefined && restoreSelection === undefined) { throw new Error('codex.driver.invalid-config') }
   return { ...base, ...(capture ? { capture } : {}), binding: { ...config.binding }, limits: { ...config.limits }, initialize: structuredClone(config.initialize),
     ...(requiredMcpTools !== undefined ? { requiredMcpTools } : {}),
     ...(mcpPolicy !== undefined ? { mcpPolicy, verifyMcpCatalog: config.verifyMcpCatalog!.bind(config) } : {}),
     ...(runtimeMcpServer !== undefined ? { runtimeMcpServer } : {}),
+    ...(restoreSelection !== undefined ? { restoreSelection } : {}),
     ...(config.attachments !== undefined ? { attachments: snapshotAttachmentPort(config.attachments)! } : {}),
     ...(config.promptSuggestions ? { promptSuggestions: Object.freeze({
       eligible: config.promptSuggestions.eligible.bind(config.promptSuggestions),
@@ -120,6 +127,17 @@ export function driverCompatibility(config: CodexDriverConfig): string {
     ...(config.requiredMcpTools !== undefined ? { requiredMcpTools: config.requiredMcpTools } : {}),
     ...(config.mcpPolicy !== undefined ? { mcpPolicy: checkpointMcpPolicy(config) } : {}),
     ...(config.runtimeMcpServer !== undefined ? { runtimeMcpServer: config.runtimeMcpServer } : {}) })).digest('hex')
+}
+
+/** Digest of this exact configuration under the Host-proven earlier selection, if one was supplied. */
+function restoreCompatibility(config: CodexDriverConfig): string | undefined {
+  const selection = config.restoreSelection
+  if (!selection) { return undefined }
+  const { effort: _effort, ...turnParams } = config.turnParams ?? {}
+  return driverCompatibility({ ...config, configRevision: selection.configRevision,
+    ...restoredAttachments(config.attachments, selection),
+    threadParams: { ...config.threadParams, model: selection.model },
+    turnParams: { ...turnParams, ...(selection.effort === undefined ? {} : { effort: selection.effort }) } })
 }
 
 export type CodexDriverCheckpoint = {
@@ -172,7 +190,7 @@ export function selectedDriverCheckpoint(value: unknown, config: CodexDriverConf
   try {
     const checkpoint = plainRecord(value)
     if (!checkpoint || checkpoint.version !== 2 || checkpoint.engine !== 'codex-app-server' || typeof checkpoint.nativeThreadId !== 'string'
-      || checkpoint.nativeThreadId.length === 0 || Buffer.byteLength(checkpoint.nativeThreadId) > 4096 || checkpoint.compatibility !== driverCompatibility(config)
+      || checkpoint.nativeThreadId.length === 0 || Buffer.byteLength(checkpoint.nativeThreadId) > 4096 || (checkpoint.compatibility !== driverCompatibility(config) && checkpoint.compatibility !== restoreCompatibility(config))
       || typeof checkpoint.legacyItemsExhausted !== 'boolean' || Object.keys(checkpoint).toSorted().join(',') !== 'compatibility,engine,itemOwners,legacyItemsExhausted,nativeThreadId,version') {throw new Error('invalid')}
     return { nativeThreadId: checkpoint.nativeThreadId, itemOwners: checkpointItems(checkpoint.itemOwners, config.limits), legacyItemsExhausted: checkpoint.legacyItemsExhausted }
   } catch { throw new Error('codex.driver.checkpoint-incompatible') }

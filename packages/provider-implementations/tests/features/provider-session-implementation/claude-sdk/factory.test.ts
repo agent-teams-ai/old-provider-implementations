@@ -3,7 +3,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { DriverFactory, Event, OpenConfig } from '@agent-teams/provider-session-contracts';
 import { createClaudeDriverFactory, openClaudeSession } from '../../../../src/claude.ts';
-import type { ClaudeDriverHost, ClaudeSdkBoundary } from '../../../../src/claude.ts';
+import type { ClaudeConfig, ClaudeDriverHost, ClaudeSdkBoundary } from '../../../../src/claude.ts';
 import { compatibility, readCheckpoint } from '../../../../src/features/provider-session-implementation/adapters/claude-sdk/config.ts';
 import { configuration, QueryFixture, request } from './support.ts';
 
@@ -410,4 +410,43 @@ test('actual Claude Session SPI emits owned thinking separately from output with
     assert.equal(JSON.stringify(events).includes('TEST-private-signature'), false);
     assert.equal(sdk.inputs.length, 1);
   } finally { assert.equal((await driver.close()).cleanup, 'confirmed'); await observing; }
+});
+
+test('a Host-proven earlier selection resumes the same conversation on a new model and effort, and relaxes nothing else', async () => {
+  const policy = (model: string) => ({ model, revision: 'policy-' + model, mimeTypes: ['image/png'] });
+  const selected = (model: string, effort: 'low' | 'high', configRevision: string, change: Partial<ClaudeConfig> = {}): ClaudeConfig => ({
+    ...configuration(), model, configRevision, nativeOptions: { effort, settingSources: ['user'] },
+    attachments: { ...policy(model), resolve: async () => undefined }, ...change });
+  const open = (config: ClaudeConfig, checkpoint: unknown, sdk = new QueryFixture()) => ({ sdk, opened: createClaudeDriverFactory({ capabilities: ['text'],
+    resolveConfiguration: async () => config, readCheckpoint: async () => checkpoint }, sdk.boundary)
+    .open({ ...request, configRevision: config.configRevision, generation: 2, ...(checkpoint === undefined ? {} : { checkpointRef: 'TEST' }) }) });
+  const first = open(selected('old-model', 'low', 'revision-1'), undefined), original = await first.opened;
+  const saved = original.driver.checkpoint(); assert.ok(saved.ok); await original.driver.close();
+  const earlier = { configRevision: 'revision-1', model: 'old-model', effort: 'low', attachments: policy('old-model') } as const;
+
+  const next = open(selected('new-model', 'high', 'revision-2', { restoreSelection: earlier }), saved.value), restored = await next.opened;
+  const renewed = restored.driver.checkpoint(); assert.ok(renewed.ok); await restored.driver.close();
+  assert.equal(next.sdk.options.resume, first.sdk.options.sessionId);
+  assert.equal(next.sdk.options.model, 'new-model'); assert.equal(next.sdk.options.effort, 'high');
+  // The new checkpoint belongs to the new selection and needs no further proof.
+  await (await open(selected('new-model', 'high', 'revision-2'), renewed.value).opened).driver.close();
+
+  const refused: readonly [string, Partial<ClaudeConfig>][] = [
+    ['no proof', {}],
+    ['other earlier model', { restoreSelection: { ...earlier, model: 'other', attachments: policy('other') } }],
+    ['other earlier effort', { restoreSelection: { ...earlier, effort: 'max' } }],
+    ['other earlier revision', { restoreSelection: { ...earlier, configRevision: 'other' } }],
+    ['other earlier attachment policy', { restoreSelection: { ...earlier, attachments: { ...policy('old-model'), revision: 'other' } } }],
+    ['account', { restoreSelection: earlier, accountBinding: 'other' }],
+    ['workspace', { restoreSelection: earlier, cwd: '/other' }],
+    ['authority', { restoreSelection: earlier, trustedBinding: 'other' }],
+    ['tools', { restoreSelection: earlier, nativeTools: ['Bash'] }],
+    ['permission mode', { restoreSelection: earlier, nativeOptions: { effort: 'high', settingSources: ['user'], permissionMode: 'plan' } }],
+  ];
+  for (const [name, change] of refused) {
+    const attempt = open(selected('new-model', 'high', 'revision-2', change), saved.value);
+    await assert.rejects(attempt.opened, /checkpoint-incompatible/u, name); assert.equal(attempt.sdk.calls, 0, name);
+  }
+  const malformed = open(selected('new-model', 'high', 'revision-2', { restoreSelection: { configRevision: 'revision-1', model: 'old-model' } }), saved.value);
+  await assert.rejects(malformed.opened, /invalid-config/u, 'missing earlier attachment policy');
 });

@@ -131,6 +131,10 @@ Restore validates the strict plain-data schema, duplicate IDs, ownership tokens
 and history count/byte bounds before any native IO. History-free version-1
 checkpoints are incompatible. Explicit restore requires that selected checkpoint;
 native resume failure cannot create a fresh thread.
+`restoreSelection` lets a Host resume a thread after changing `threadParams.model` or
+`turnParams.effort`: the checkpoint must match the current configuration under exactly
+the earlier model, effort, configuration revision and attachment policy it carries.
+The new model goes to `thread/resume`, the new effort to the next `turn/start`.
 The Host must reconcile native persistence and recovery eligibility before opening.
 Managed MCP consumers may explicitly mark one caller-owned HTTP server with
 `runtimeMcpServer`. Its required tools and existing `trustedBinding` bind its

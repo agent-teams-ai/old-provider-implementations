@@ -12,3 +12,4 @@ export type { ClaudeModelProbeConfig, ClaudeModelProbeBoundary } from './feature
 export type { ClaudeSubagentPort, ClaudeSubagentObservation, ClaudeSubagentAuthorization } from './features/provider-session-implementation/internal.ts';
 
 export { captureClaudeExtraArgs } from './features/provider-session-implementation/internal.ts';
+export type { RestoreSelection } from './features/provider-session-implementation/internal.ts';
