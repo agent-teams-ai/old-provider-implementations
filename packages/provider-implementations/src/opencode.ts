@@ -47,3 +47,4 @@ export type { OpenCodeV1DriverConfig } from './features/provider-session-impleme
 export { captureOpenCodeExtraArgs } from './features/provider-session-implementation/internal.ts';
 export type { OpenCodeInputWindowPort, OpenCodeInputWindowRequest, OpenCodeInputWindowItem,
   OpenCodeV1InputWindowItem, OpenCodeV2InputWindowItem } from './features/provider-session-implementation/internal.ts';
+export { openCodeFailureReason } from './features/provider-session-implementation/internal.ts';

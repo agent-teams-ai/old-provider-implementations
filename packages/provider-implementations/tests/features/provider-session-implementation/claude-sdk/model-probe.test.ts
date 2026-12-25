@@ -237,3 +237,27 @@ test('deadline seals input admission while original owner cleanup is still pendi
     });
   }
 });
+
+test('a refused probe reports one closed reason and never the native text', async () => {
+  const retry = (session: string, error_status: number | null, error: string) => ({ type: 'system', subtype: 'api_retry', session_id: session, error_status, error });
+  const refusal = (session: string, error: string) => ({ type: 'assistant', session_id: session, parent_tool_use_id: null, error, message: { model: '<synthetic>', content: [{ type: 'text', text: 'TEST-private-body' }] } });
+  const cases: [string[], (session: string) => Record<string, unknown>[]][] = [
+    [['auth'], session => [refusal(session, 'authentication_failed')]],
+    [['rate-limited'], session => [refusal(session, 'rate_limit')]],
+    [['rate-limited'], session => [refusal(session, 'billing_error')]],
+    [['model-unavailable'], session => [refusal(session, 'model_not_found')]],
+    [['provider-error'], session => [refusal(session, 'TEST-private-code')]],
+    [['network'], session => [retry(session, null, 'unknown'), refusal(session, 'unknown')]],
+    [['provider-error'], session => [retry(session, null, 'unknown'), retry(session, 500, 'server_error'), refusal(session, 'server_error')]],
+    [[], () => [refusal('TEST-foreign', 'authentication_failed')]],
+  ];
+  for (const [expected, extra] of cases) {
+    const f = new Fixture(), reasons: string[] = []; f.messages = session => [frames(session)[0]!, ...extra(session)];
+    assert.equal(await probeClaudeModel({ ...config(), observeFailure: reason => { reasons.push(reason); throw new Error('TEST-private-observer'); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, expected); assert.equal(f.closed, 1);
+  }
+  const recovered = new Fixture(), reasons: string[] = [];
+  recovered.messages = session => { const rows = frames(session); return [rows[0]!, retry(session, 429, 'rate_limit'), ...rows.slice(1)]; };
+  assert.equal(await probeClaudeModel({ ...config(), observeFailure: reason => { reasons.push(reason); } }, undefined, recovered.boundary), true);
+  assert.deepEqual(reasons, []);
+});

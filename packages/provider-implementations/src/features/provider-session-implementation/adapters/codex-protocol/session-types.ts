@@ -2,11 +2,14 @@ import type { CodexAppServerToolApprovalRequest } from '../../contracts/codex-ap
 import type { CodexApprovalReply } from './approval-response.ts'
 import type { CodexNativeNormalizedEvent } from '../../contracts/codex-events.ts'
 import type { CodexRequestContext } from './rpc-types.ts'
+import type { ProviderFailureReason } from '../../contracts/failure-reason.ts'
 
 export type CodexTurnRef = { readonly threadId: string; readonly turnId: string }
 export type CodexTurnOutcome = CodexTurnRef & {
   readonly outcome: 'completed' | 'failed' | 'interrupted' | 'unknown'
   readonly errorMessage?: string
+  /** Only on `failed`: closed reason from native codexErrorInfo. */
+  readonly failureReason?: ProviderFailureReason
 }
 export type CodexTurnSubmission = {
   /** Native turn/start receipt, not a task/turn completion or durable input ACK. */

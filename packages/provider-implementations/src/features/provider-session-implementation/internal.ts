@@ -100,3 +100,5 @@ export type { CodexMcpPolicy, CodexSelectedMcpServers } from './adapters/codex-p
 
 export { captureCodexConfiguredMcpCatalog } from './adapters/codex-protocol/mcp-catalog.ts'
 export type { RestoreSelection } from './adapters/provider-session-io/restore-selection.ts';
+export type { ProviderFailureReason, ProviderFailureObserver } from './contracts/failure-reason.ts';
+export { openCodeFailureReason } from './adapters/opencode-protocol/failure-reason.ts';

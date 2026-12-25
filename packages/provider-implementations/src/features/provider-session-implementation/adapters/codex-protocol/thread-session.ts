@@ -1,7 +1,7 @@
 import type { CodexAppServerRequest, CodexAppServerToolApprovalRequest } from '../../contracts/codex-approval.ts'
 import { normalizeCodexAppServerApprovalRequest } from './approval-request.ts'
 import { encodeCodexApprovalResponse } from './approval-response.ts'
-import { CodexNotificationMapper, nativeTurnError, nativeTurnId, nativeTurnOutcome } from './notification-mapper.ts'
+import { CodexNotificationMapper, nativeTurnError, nativeFailureReason, nativeTurnId, nativeTurnOutcome } from './notification-mapper.ts'
 import { CodexProtocolError } from './rpc-types.ts'
 import type { CodexServerReply } from './rpc-types.ts'
 import { deferred, untilAbort } from './session-types.ts'
@@ -188,7 +188,8 @@ export class CodexThreadSession {
     const errorMessage = nativeTurnError(params)
     turn.cleanup()
     this.active = undefined
-    turn.completed.resolve({ ...turn.ref, outcome, ...(errorMessage !== undefined ? { errorMessage } : {}) })
+    turn.completed.resolve({ ...turn.ref, outcome, ...(errorMessage !== undefined ? { errorMessage } : {}),
+      ...(outcome === 'failed' ? { failureReason: nativeFailureReason(record(params.turn)?.error) } : {}) })
     // Revocation invokes external abort callbacks synchronously. Commit the known
     // terminal first so they cannot erase it or make a targeted control look unknown.
     turn.lifecycle.abort()

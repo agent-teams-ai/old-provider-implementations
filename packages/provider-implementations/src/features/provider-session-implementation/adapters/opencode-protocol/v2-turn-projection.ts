@@ -1,5 +1,6 @@
 import { record, same, assistantLineage, messageIDFromEvent, terminal } from './v2-projection-helpers.ts'
 import { projectNativeAssistants } from './v2-assistant-projection.ts'
+import { openCodeFailureReason } from './failure-reason.ts'
 import { matchesNativeV2Pngs } from './v2-attachments.ts'
 import type { OpenCodeV2NativeTurnCut, OpenCodeV2NativeTurn, OpenCodeV2NativeLogEvent } from './v2-projection-types.ts'
 const empty = (state: OpenCodeV2NativeTurn['state'], reason: string): OpenCodeV2NativeTurn => ({ state, reason, assistantMessageIds: [], text: '', tools: [] })
@@ -81,6 +82,7 @@ function deliveredTurn(input: OpenCodeV2NativeTurnCut, delivered: OpenCodeV2Nati
   const state = terminalProjection(input, ending, assistants)
   if (state !== 'succeeded' && state !== 'failed' && state !== 'cancelled') { return unknown(state) }
   return { state, reason: ending.type, ...facts,
+    ...(state === 'failed' ? { failureReason: openCodeFailureReason(ending.data.error) } : {}),
     ...(state === 'failed' && requestRejected(input, interval, ending, assistants) ? { terminalCode: 'unsupported' as const } : {}) }
 }
 /** Native turn facts only. No product message/task receipt inference or writer. */

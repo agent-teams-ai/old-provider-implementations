@@ -311,3 +311,28 @@ test('malformed or foreign metadata, unknown notifications and metadata-looking 
   assert.deepEqual(request.counts(), { launches: 1, disposals: 1 })
   assert.equal(request.native.writes.filter(row => row.method === 'turn/start').length, 1)
 })
+
+test('a failed native turn reports one closed reason and never the native text', async t => {
+  for (const [codexErrorInfo, expected] of [
+    ['unauthorized', 'auth'], ['usageLimitExceeded', 'rate-limited'], ['rateLimitExceeded', 'rate-limited'],
+    [{ responseStreamDisconnected: { httpStatusCode: null } }, 'network'], [{ httpConnectionFailed: { httpStatusCode: 401 } }, 'auth'],
+    [{ responseTooManyFailedAttempts: { httpStatusCode: 429 } }, 'rate-limited'], [{ responseStreamConnectionFailed: { httpStatusCode: 404 } }, 'model-unavailable'],
+    ['badRequest', 'provider-error'], [undefined, 'provider-error'],
+  ] as const) {
+    const s = await setup(t), reasons: string[] = []
+    s.config.observeFailure = reason => { reasons.push(reason) }
+    const pending = probeCodexModel(s.config); await s.started()
+    await s.native.command({ kind: 'notify', method: 'turn/completed', params: { threadId: 'TEST-thread',
+      turn: { id: 'turn-1', status: 'failed', error: { message: 'TEST-private-body', codexErrorInfo } } } })
+    assert.equal(await pending, false); assert.deepEqual(reasons, [expected])
+  }
+})
+
+test('a probe that ends on its deadline reports the cause of the native retries', async t => {
+  const s = await setup(t), reasons: string[] = []
+  s.config.timeoutMs = 300; s.config.observeFailure = reason => { reasons.push(reason) }
+  const pending = probeCodexModel(s.config); const refused = assert.rejects(pending, /codex.probe.timeout/); await s.started()
+  await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true,
+    error: { message: 'TEST-private-body', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } })
+  await refused; assert.deepEqual(reasons, ['network'])
+})

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { projectOpenCodeV2NativeTurn } from '../../../../src/opencode.ts'
 import type { OpenCodeV2NativeTurnCut } from '../../../../src/opencode.ts'
 
+import { openCodeFailureReason } from '../../../../src/opencode.ts'
 import { cut, editCut, rejectedRequestCut, sessionID, assistantID, content, toolInput } from './v2-cut-fixture.ts'
 
 function assistant(value: OpenCodeV2NativeTurnCut) { return value.messages.data.find(row => row.id === assistantID)! }
@@ -238,4 +239,26 @@ test('trimmed or absent native history cannot become input-not-delivered pending
   assert.equal(projectOpenCodeV2NativeTurn(trimmed).state, 'unknown')
   assert.equal(projectOpenCodeV2NativeTurn(trimmed).reason, 'missing_native_log_prefix')
   assert.equal(projectOpenCodeV2NativeTurn({ ...value, log: { synced: true, watermark: null, events: [] } }).state, 'unknown')
+})
+
+test('a failed native turn exposes one closed reason by exact native type and status', () => {
+  for (const [error, expected] of [
+    [{ type: 'provider.auth', status: 401 }, 'auth'], [{ type: 'provider.rate-limit', status: 429 }, 'rate-limited'],
+    [{ type: 'provider.quota', status: 402 }, 'rate-limited'], [{ type: 'provider.transport' }, 'network'], [{ type: 'provider.timeout' }, 'network'],
+    [{ type: 'provider.no-route' }, 'model-unavailable'], [{ type: 'provider.invalid-request', status: 404 }, 'model-unavailable'],
+    [{ type: 'provider.invalid-request', status: 400 }, 'provider-error'], [{ type: 'TEST-private-type' }, 'provider-error'],
+  ] as const) {
+    const value = rejectedRequestCut(400), native = { ...error, message: 'TEST-private-body' }
+    assistant(value).data = { ...assistant(value).data, error: native }
+    for (const event of value.log.events) {
+      if (event.type === 'session.step.failed' || event.type === 'session.execution.failed') { event.data = { ...event.data, error: native } }
+    }
+    const projected = projectOpenCodeV2NativeTurn(value)
+    assert.equal(projected.state, 'failed'); assert.equal(projected.failureReason, expected)
+    assert.doesNotMatch(JSON.stringify(projected), /TEST-private/)
+  }
+  assert.equal(projectOpenCodeV2NativeTurn(cut('2.1.4')).failureReason, undefined)
+  // V1 assistant errors keep their own shape.
+  assert.equal(openCodeFailureReason({ name: 'ProviderAuthError', data: { message: 'TEST-private' } }), 'auth')
+  assert.equal(openCodeFailureReason({ name: 'APIError', data: { statusCode: 429 } }), 'rate-limited')
 })

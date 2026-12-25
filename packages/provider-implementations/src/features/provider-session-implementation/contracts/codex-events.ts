@@ -1,3 +1,5 @@
+import type { ProviderFailureReason } from './failure-reason.ts'
+
 export type CodexNativeToolSource = 'mcp' | 'native'
 
 export type CodexNativeNormalizedEvent =
@@ -62,6 +64,8 @@ export type CodexNativeNormalizedEvent =
       type: 'warning'
       source: 'stderr' | 'codex'
       text: string
+      /** Only on native `error` notifications. */
+      failureReason?: ProviderFailureReason
     }
   | {
       type: 'unsupported_raw_event'

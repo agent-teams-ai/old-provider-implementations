@@ -3,6 +3,8 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { nativeManagementConfiguration } from './native-management-config.ts';
 import type { ClaudeNativeManagementConfig } from './native-management-config.ts';
+import { reportFailureReason } from '../provider-session-io/failure-reason.ts';
+import type { ProviderFailureObserver, ProviderFailureReason } from '../../contracts/failure-reason.ts';
 import type { ModelInfo, Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
 export type ClaudeModelProbeConfig = ClaudeNativeManagementConfig & {
@@ -11,6 +13,8 @@ export type ClaudeModelProbeConfig = ClaudeNativeManagementConfig & {
   context?: 'model-default' | 'one-million';
   /** Caller rechecks the original authority immediately before the only SDK input. */
   canSubmit: () => boolean;
+  /** At most once, after cleanup, when the probe did not succeed and the native API reported why. */
+  observeFailure?: ProviderFailureObserver;
   /** Passive finite diagnostic only; never receives native payloads or changes the outcome. */
   observeRefusal?: (reason: 'eof' | 'initialization-invalid' | 'assistant-invalid' | 'result-invalid' | 'forbidden-event' | 'authority-lost'
     | 'assistant-before-init' | 'assistant-session' | 'assistant-parent' | 'assistant-model' | 'assistant-content' | 'assistant-content-block'
@@ -24,6 +28,7 @@ const configuration = nativeManagementConfiguration.safeExtend({
   effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
   context: z.enum(['model-default', 'one-million']).optional(),
   canSubmit: z.custom<() => boolean>(value => typeof value === 'function'),
+  observeFailure: z.custom<ProviderFailureObserver>(value => typeof value === 'function').optional(),
   observeRefusal: z.custom<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>(value => typeof value === 'function').optional(),
 });
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -59,6 +64,21 @@ function usageKey(usage: Record<string, unknown>, expected: string, oneMillion: 
   if (Object.hasOwn(usage, expected)) return expected;
   const suffixed = `${expected}[1m]`;
   return oneMillion && Object.hasOwn(usage, suffixed) ? suffixed : undefined;
+}
+
+/** The SDK's closed error code on this probe's own main thread; connection retries have no HTTP status. */
+function apiFailure(value: Record<string, unknown>, session: string): ProviderFailureReason | undefined {
+  if (value.session_id !== session) { return undefined; }
+  const retry = value.type === 'system' && value.subtype === 'api_retry';
+  if (!retry && (value.type !== 'assistant' || value.parent_tool_use_id !== null || value.error === undefined)) { return undefined; }
+  if (retry && value.error_status === null) { return 'network'; }
+  switch (value.error) {
+    case 'authentication_failed': case 'oauth_org_not_allowed': case 'account_on_hold': case 'verification_required':
+    case 'cloud_credential_error': return 'auth';
+    case 'rate_limit': case 'billing_error': return 'rate-limited';
+    case 'model_not_found': return 'model-unavailable';
+    default: return 'provider-error';
+  }
 }
 
 /** Finite failed predicates only; no native identifiers, text or content. */
@@ -98,7 +118,8 @@ function successfulResult(value: Record<string, unknown>, expected: string, sess
 
 /** Requires actual main-thread text and terminal usage of exactly the selected native model. */
 async function consume(native: AsyncIterable<unknown>, expected: string, session: string, oneMillion: boolean,
-  refuse: (reason: Parameters<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>[0]) => false): Promise<boolean> {
+  refuse: (reason: Parameters<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>[0]) => false,
+  observe: (reason: ProviderFailureReason, retry: boolean) => void): Promise<boolean> {
   let text = false;
   let initialized = false;
   let bytes = 0;
@@ -111,7 +132,8 @@ async function consume(native: AsyncIterable<unknown>, expected: string, session
     const raw = next.value;
     bytes += Buffer.byteLength(serialized(raw)); events++;
     if (bytes > 512 * 1024 || events > 256) { throw new Error('claude.probe.output-limit'); }
-    const value = record(raw);
+    const value = record(raw), failure = apiFailure(value, session);
+    if (failure !== undefined) { observe(failure, value.type === 'system'); }
     if (value.type === 'system' && value.subtype === 'init') {
       if (value.session_id !== session || value.permissionMode !== 'dontAsk' || !Array.isArray(value.tools) || value.tools.length) { return refuse('initialization-invalid'); }
       initialized = true;
@@ -171,6 +193,8 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
   let cancel: (() => void) | undefined;
   let result = false;
   let failed: Error | undefined;
+  // A generic final error keeps the more specific cause of the native retry before it.
+  let nativeFailure: ProviderFailureReason | undefined;
   try {
     const cancelled = new Promise<never>((_resolve, reject) => {
       cancel = () => { reject(new Error('claude.probe.cancelled')); };
@@ -192,7 +216,8 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
       const expected = expectedModel(await active.supportedModels(), captured.model, captured.effort);
       if (sealed() || signal?.aborted === true || abortController.signal.aborted || !captured.canSubmit()) { throw new Error('claude.probe.cancelled'); }
       release();
-      return consume(active, expected, session, captured.context === 'one-million' || captured.model.endsWith('[1m]'), refuse);
+      return consume(active, expected, session, captured.context === 'one-million' || captured.model.endsWith('[1m]'), refuse,
+        (reason, retry) => { if (retry || nativeFailure === undefined || reason !== 'provider-error') { nativeFailure = reason; } });
     })(native);
     result = await Promise.race([read, timeout, cancelled]);
     if (signalAborted(signal) || !captured.canSubmit()) { result = refuse('authority-lost'); }
@@ -210,6 +235,7 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
     abortController.abort(); release(); releaseInput();
     try { native?.close(); } catch { failed = new Error('claude.probe.cleanup-unconfirmed'); }
   }
+  if (!result && nativeFailure !== undefined && !signalAborted(signal)) { reportFailureReason(captured.observeFailure, nativeFailure); }
   if (failed) { throw failed; }
   return result;
 }

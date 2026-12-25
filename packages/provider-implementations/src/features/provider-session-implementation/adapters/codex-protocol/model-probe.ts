@@ -4,6 +4,8 @@ import { record, string } from './wire-frames.ts'
 import { decodeRateLimits } from './rate-limits.ts'
 import type { CodexAppServerTransport } from './rpc-types.ts'
 import { CodexAppServerClient } from './app-server.ts'
+import { reportFailureReason } from '../provider-session-io/failure-reason.ts'
+import type { ProviderFailureReason } from '../../contracts/failure-reason.ts'
 import { bounded } from '../provider-session-io/io.ts'
 import { captureCodexModelProbe } from './model-probe-config.ts'
 import type { CodexModelProbeConfig, CodexModelProbeConnection } from './model-probe-config.ts'
@@ -111,7 +113,7 @@ function connection(value: CodexModelProbeConnection, retain: (dispose: () => Pr
   return { transport: { read: read.bind(transport), write: write.bind(transport) }, dispose: capturedDispose }
 }
 
-async function infer(client: CodexAppServerClient, captured: CodexModelProbeConfig, observed: ReturnType<typeof observations>, current: () => boolean, signal: AbortSignal): Promise<boolean> {
+async function infer(client: CodexAppServerClient, captured: CodexModelProbeConfig, observed: ReturnType<typeof observations>, current: () => boolean, signal: AbortSignal, failed: (reason: ProviderFailureReason) => void): Promise<boolean> {
   await client.initialize({ clientInfo: { name: 'codex-model-probe', version: '1' } })
   if (client.getRuntimeIdentity().codexHome !== captured.environment.CODEX_HOME) {throw new Error('codex.probe.namespace-mismatch')}
   const thread = await client.startThread({ cwd: captured.cwd, model: captured.model, ...(captured.modelProvider !== undefined && captured.modelProvider.length > 0 ? { modelProvider: captured.modelProvider } : {}), approvalPolicy: 'never', sandbox: 'read-only' })
@@ -125,6 +127,7 @@ async function infer(client: CodexAppServerClient, captured: CodexModelProbeConf
     const ref = await turn.accepted, terminal = await turn.completed
     if (terminal.outcome === 'unknown') {throw new Error('codex.probe.unknown')}
     if (!current()) {throw new Error('codex.probe.cancelled')}
+    if (terminal.failureReason !== undefined) {failed(terminal.failureReason)}
     return terminal.outcome === 'completed' && observed.valid(ref)
   }
   return false
@@ -147,6 +150,7 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
   const stop = new AbortController()
   const current = () => !stop.signal.aborted && signal?.aborted !== true && authorized()
   let client: CodexAppServerClient | undefined, dispose: (() => Promise<boolean>) | undefined
+  let nativeFailure: ProviderFailureReason | undefined
   let reason: string | undefined, result = false, timer: ReturnType<typeof setTimeout> | undefined
   const abort = () => { stop.abort(); client?.close() }
   signal?.addEventListener('abort', abort, { once: true })
@@ -159,10 +163,14 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
     client = new CodexAppServerClient({ transport: { read: readSignal => transport.read(readSignal), write(frame, requestSignal) {
       if (!current() || requestSignal.aborted) {throw new Error('codex.probe.cancelled')}
       return transport.write(frame, requestSignal)
-    } }, onEvent: event => {observed.onEvent(event)}, onServerRequest: () => {observed.reject()}, requestApproval: async request => ({ kind: 'decision', decision: request.method === 'execCommandApproval' || request.method === 'applyPatchApproval' ? 'denied' : 'decline' }),
+    } }, onEvent: event => {
+      observed.onEvent(event)
+      // Native retries can outlast the probe deadline; a generic terminal error keeps their more specific cause.
+      if (event.event.type === 'warning' && event.event.failureReason !== undefined) {nativeFailure = event.event.failureReason}
+    }, onServerRequest: () => {observed.reject()}, requestApproval: async request => ({ kind: 'decision', decision: request.method === 'execCommandApproval' || request.method === 'applyPatchApproval' ? 'denied' : 'decline' }),
       limits: { requestTimeoutMs: captured.timeoutMs, maxPendingRequests: 8, maxServerRequests: 8, maxQueuedWrites: 16 }, maxThreads: 1, maxQueuedTurns: 1,
       maxBufferedNotifications: 64, maxTextBytes: 512 * 1024 })
-    result = await infer(client, captured, observed, current, stop.signal)
+    result = await infer(client, captured, observed, current, stop.signal, failure => {if (nativeFailure === undefined || failure !== 'provider-error') {nativeFailure = failure}})
   } catch (error) {
     reason ??= failure(error, stop.signal.aborted || signalAborted(signal))
   } finally {
@@ -173,6 +181,7 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
       catch {reason = 'codex.probe.cleanup-unconfirmed'}
     }
   }
+  if (!result && nativeFailure !== undefined && !signalAborted(signal)) {reportFailureReason(captured.observeFailure, nativeFailure)}
   if (reason !== undefined && reason.length > 0) {throw new Error(reason)}
   return result
 }
