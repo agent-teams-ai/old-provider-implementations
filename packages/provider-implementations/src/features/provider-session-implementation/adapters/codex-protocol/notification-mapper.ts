@@ -1,3 +1,5 @@
+import { failureReasonFromStatus } from '../provider-session-io/failure-reason.ts'
+import type { ProviderFailureReason } from '../../contracts/failure-reason.ts'
 import type { CodexNativeNormalizedEvent } from '../../contracts/codex-events.ts'
 import { CodexProtocolError } from './rpc-types.ts'
 import { record, string } from './wire-frames.ts'
@@ -41,6 +43,23 @@ export function nativeTurnOutcome(params: Record<string, unknown>): 'completed' 
 export function nativeTurnError(params: Record<string, unknown>): string | undefined {
   const error = record(record(params.turn)?.error)
   return string(error?.message) ?? string(error?.additionalDetails) ?? undefined
+}
+/** Codex 0.162.0 shows a limited retry as `Reconnecting... 2/5`; no typed field tells it from an endless wait for the network. */
+function nativeRetry(params: Record<string, unknown>, message: string): { retry?: 'limited' | 'unlimited' } {
+  return params.willRetry === true ? { retry: /\s\d+\/\d+$/u.test(message) ? 'limited' : 'unlimited' } : {}
+}
+/** Exact codexErrorInfo variants of app-server 0.162.0; the native message never decides the reason. */
+export function nativeFailureReason(error: unknown): ProviderFailureReason {
+  const info = record(error)?.codexErrorInfo
+  if (info === 'unauthorized') {return 'auth'}
+  if (info === 'usageLimitExceeded' || info === 'rateLimitExceeded') {return 'rate-limited'}
+  const variants = record(info)
+  for (const name of ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected', 'responseTooManyFailedAttempts']) {
+    const failure = record(variants?.[name])
+    // These are transport variants; without an HTTP status no response was received.
+    if (failure) {return typeof failure.httpStatusCode === 'number' ? failureReasonFromStatus(failure.httpStatusCode) : 'network'}
+  }
+  return 'provider-error'
 }
 function terminalEvent(params: Record<string, unknown>): CodexNativeNormalizedEvent {
   const outcome = nativeTurnOutcome(params), turnId = nativeTurnId(params), errorMessage = nativeTurnError(params)
@@ -96,7 +115,7 @@ export class CodexNotificationMapper {
     }
     if (method === 'warning' || method === 'error') {
       const text = string(params.message) ?? string(record(params.error)?.message)
-      return text !== null ? [{ type: 'warning', source: 'codex', text }] : this.unsupported(method, params)
+      return text !== null ? [{ type: 'warning', source: 'codex', text, ...(method === 'error' ? { failureReason: nativeFailureReason(params.error), ...nativeRetry(params, text) } : {}) }] : this.unsupported(method, params)
     }
     return this.unsupported(method, params)
   }

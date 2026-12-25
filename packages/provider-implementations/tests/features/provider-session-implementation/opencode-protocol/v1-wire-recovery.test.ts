@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict'
+import { channel } from 'node:diagnostics_channel'
 import { test } from 'node:test'
+import { performance } from 'node:perf_hooks'
 import { setImmediate as turn } from 'node:timers/promises'
 import { createOpenCodeV1DriverFactory } from '../../../../src/opencode.ts'
 import type { OpenCodeV1DriverConfig } from '../../../../src/opencode.ts'
 import type { Event, OpenConfig, Session } from '@agent-teams/provider-session-contracts'
 import type { OpenCodeMessage } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/types.ts'
 
+/**
+ * v1-wire-recovery.test.ts drives the public V1 session against finite native
+ * protocol facts. Each accepted fixture prompt writes one original user message
+ * and its bound assistant reply. Independent counters distinguish submitted
+ * prompts from transport attempts, so an uncertain network result cannot stand
+ * in for proof that a native effect did or did not occur.
+ *
+ * The cases retain the original input identity while reads recover within their
+ * existing operation budget. Lost write responses, repeated read failures,
+ * cancellation, and unreadable bodies remain uncertain. Cleanup closes every opened driver
+ * and waits for its observable stream to end, which also checks that recovery
+ * leaves no work outside the original session lifetime.
+ */
 const request: OpenConfig = { tenantId: 'TEST-tenant', projectId: 'TEST-project', sessionId: 'TEST-session', generation: 1, configRevision: 'TEST-r1', requiredCapabilities: ['text'] }
 const nativeSessionId = 'ses_TESTreset', directory = '/TEST/v1-reset'
 const reset = () => new TypeError('TEST transport reset', { cause: { code: 'ECONNRESET' } })
@@ -102,11 +117,17 @@ test('public V1 exhausted original operation deadline prevents a GET reset retry
   finally { await opened.close() }
 })
 
-test('public V1 forwards endpoint abort before the longer wire budget and never retries its reset', async t => {
+// The endpoint abort ends its observation cut without a reset retry inside that
+// cut. The cut is tolerated as unconfirmed, and the next observation tick rereads
+// native facts and completes the original with one prompt and no abort.
+test('public V1 forwards endpoint abort before the longer wire budget, never retries its reset, and rereads next tick', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 })
   let endpointSignal: AbortSignal | undefined
+  const tolerated = channel('agent-teams:opencode-v1:observation-read-tolerated'), toleratedReads: unknown[] = []
+  const observeTolerated = (message: unknown) => { toleratedReads.push(message) }
+  tolerated.subscribe(observeTolerated)
   const f = fixture(incoming => {
-    if (incoming.method === 'GET' && new URL(incoming.url).pathname === '/permission') {
+    if (incoming.method === 'GET' && new URL(incoming.url).pathname === '/permission' && endpointSignal === undefined) {
       endpointSignal = incoming.signal
       return new Promise<Response>((_, reject) => incoming.signal.addEventListener('abort', () => reject(reset()), { once: true }))
     }
@@ -118,10 +139,16 @@ test('public V1 forwards endpoint abort before the longer wire budget and never 
     await until(() => endpointSignal !== undefined)
     assert.equal(endpointSignal!.aborted, false); t.mock.timers.tick(2500)
     assert.equal(endpointSignal!.aborted, true, '2500ms endpoint deadline must reach fetch before 5000ms wire deadline')
-    await until(() => opened.events.some(event => event.kind === 'result'))
-    assert.equal(f.calls.filter(call => call.path === '/permission').length, 1)
-    assert.ok(opened.events.some(event => event.kind === 'result' && event.outcome === 'unknown'))
-  } finally { await opened.close() }
+    await until(() => toleratedReads.length === 1); await turn()
+    assert.equal(f.calls.filter(call => call.path === '/permission').length, 1, 'no reset retry inside the timed-out cut')
+    // The observer's 100ms tick may use an unmocked timer; grant it both ways.
+    t.mock.timers.tick(100)
+    const end = performance.now() + 5000
+    while (!opened.events.some(event => event.kind === 'result') && performance.now() < end) await turn()
+    assert.deepEqual(opened.events.filter(event => event.kind === 'result').map(event => [event.inputId, event.operationRef, event.outcome]), [[input.inputId, input.operationRef, 'succeeded']])
+    assert.equal(f.calls.filter(call => call.path === '/permission').length, 2)
+    assert.equal(f.submitted.length, 1); assert.equal(f.calls.filter(call => call.method === 'POST').length, 1)
+  } finally { tolerated.unsubscribe(observeTolerated); await opened.close() }
 })
 
 for (const kind of ['timeout', 'body-reset', 'bad-media', 'invalid-json'] as const) {
@@ -137,14 +164,96 @@ for (const kind of ['timeout', 'body-reset', 'bad-media', 'invalid-json'] as con
   })
 }
 
-test('public V1 common client cannot add recovery after the one shared wire-use GET retry is spent', async () => {
+test('public V1 gives every GET of one wire use its own single reset repeat', async () => {
   let gets = 0
-  const f = fixture(incoming => { if (incoming.method === 'GET' && ++gets !== 2) throw reset() })
+  const f = fixture(incoming => { if (incoming.method === 'GET' && ++gets % 2 === 1) throw reset() })
   const opened = await f.open()
   try {
-    assert.deepEqual(await opened.driver.submit(input), { ok: false, code: 'dependency-unavailable', delivery: 'known-not-sent' })
-    assert.equal(gets, 3, 'one session GET reset+retry, then history reset with no second recovery')
-    assert.deepEqual(f.calls.map(call => call.path), ['/session/' + nativeSessionId, '/session/' + nativeSessionId, '/session/' + nativeSessionId + '/message'])
+    assert.equal((await opened.driver.submit(input)).ok, true)
+    await until(() => opened.events.some(event => event.kind === 'result'))
+    assert.deepEqual(opened.events.filter(event => event.kind === 'result').map(event => event.outcome), ['succeeded'])
+    assert.deepEqual(f.calls.slice(0, 4).map(call => call.path), ['/session/' + nativeSessionId, '/session/' + nativeSessionId, '/session/' + nativeSessionId + '/message', '/session/' + nativeSessionId + '/message'])
+    assert.equal(f.submitted.length, 1); assert.equal(f.calls.filter(call => call.method === 'POST').length, 1)
+  } finally { await opened.close() }
+})
+
+
+/** closed supplies the Node fetch wrapper and Undici socket code expected by these transport recovery assertions. */
+const closed = () => new TypeError('TEST peer closed', { cause: { code: 'UND_ERR_SOCKET' } })
+
+// An original input is accepted before its first message read loses the socket.
+// Recovery rereads native facts and completes that input without another prompt POST.
+test('public V1 recovers a post-handoff Undici message GET close without replaying input', async () => {
+  let posted = false
+  let losses = 0
+  const f = fixture(incoming => {
+    if (incoming.method === 'POST') posted = true
+    if (posted && incoming.method === 'GET' && new URL(incoming.url).pathname.endsWith('/message') && losses++ === 0) throw closed()
+  })
+  const opened = await f.open()
+  try {
+    assert.equal((await opened.driver.submit(input)).ok, true)
+    await until(() => opened.events.some(event => event.kind === 'result'))
+    assert.deepEqual(opened.events.filter(event => event.kind === 'result').map(event => [event.inputId, event.operationRef, event.outcome]), [[input.inputId, input.operationRef, 'succeeded']])
+    assert.equal(f.submitted.length, 1)
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1)
+  } finally { await opened.close() }
+})
+
+// The first post-handoff read and its recovery both lose their sockets.
+// The driver preserves an unknown outcome after its original single prompt effect.
+test('public V1 remains unknown after two post-handoff Undici GET closes', async () => {
+  let posted = false
+  const f = fixture(incoming => {
+    if (incoming.method === 'POST') posted = true
+    else if (posted) throw closed()
+  })
+  const opened = await f.open()
+  try {
+    assert.equal((await opened.driver.submit(input)).ok, true)
+    await until(() => opened.events.some(event => event.kind === 'result'))
+    const firstPost = f.calls.findIndex(call => call.method === 'POST')
+    assert.equal(f.calls.slice(firstPost + 1).filter(call => call.method === 'GET').length, 2)
+    assert.equal(f.submitted.length, 1)
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1)
+    assert.ok(opened.events.some(event => event.kind === 'result' && event.outcome === 'unknown'))
+  } finally { await opened.close() }
+})
+
+// The fixture records an effect for a prompt whose response socket is lost.
+// The driver preserves uncertainty and leaves that potentially applied POST unreplayed.
+test('public V1 never replays an Undici prompt POST close', async () => {
+  let effects = 0
+  const f = fixture(incoming => {
+    if (incoming.method === 'POST') {
+      effects++
+      throw closed()
+    }
+  })
+  const opened = await f.open()
+  try {
+    assert.deepEqual(await opened.driver.submit(input), { ok: false, code: 'unknown' })
+    await until(() => opened.events.some(event => event.kind === 'result'))
+    assert.equal(effects, 1)
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1)
+  } finally { await opened.close() }
+})
+
+// Caller close aborts the driver while its GET reports an Undici socket failure.
+// Neither recovery nor prompt submission may begin after that original lifetime ends.
+test('public V1 cancellation prevents recovery of an Undici socket close', async () => {
+  let driver: Session | undefined
+  let close: Promise<unknown> | undefined
+  const f = fixture(() => {
+    close = driver!.close()
+    throw closed()
+  })
+  const opened = await f.open()
+  driver = opened.driver
+  try {
+    assert.equal((await driver.submit(input)).ok, false)
+    await close
+    assert.equal(f.calls.length, 1)
     assert.equal(f.submitted.length, 0)
   } finally { await opened.close() }
 })

@@ -1,3 +1,5 @@
+import type { ProviderFailureReason } from './failure-reason.ts'
+
 export type CodexNativeToolSource = 'mcp' | 'native'
 
 export type CodexNativeNormalizedEvent =
@@ -62,6 +64,10 @@ export type CodexNativeNormalizedEvent =
       type: 'warning'
       source: 'stderr' | 'codex'
       text: string
+      /** Only on native `error` notifications. */
+      failureReason?: ProviderFailureReason
+      /** Codex tries this request again: a limited number of times, or until the network returns. */
+      retry?: 'limited' | 'unlimited'
     }
   | {
       type: 'unsupported_raw_event'

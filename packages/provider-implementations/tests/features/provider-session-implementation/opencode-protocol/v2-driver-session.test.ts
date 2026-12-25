@@ -31,6 +31,7 @@ test('native session consumer serializes two actual HTTP inputs and preserves ca
   for (const requestRejection of [400, 422] as const) {
     const rejectedHost = await driverPeer({ requestRejection }); t.after(rejectedHost.close)
     const rejectedConfig = nativeConfig(rejectedHost); rejectedConfig.version = '2.1.4'
+    const reasons: string[] = []; rejectedConfig.observeFailure = reason => { reasons.push(reason) }
     const rejected = createV2DriverSession(rejectedConfig), failedEvents: Event[] = []
     const done = (async () => { for await (const event of rejected.observe()) { failedEvents.push(event) } })()
     try {
@@ -41,6 +42,7 @@ test('native session consumer serializes two actual HTTP inputs and preserves ca
         inputId: 'TEST-rejected', operationRef: 'TEST-rejected-op',
       })
       assert.equal(JSON.stringify(failedEvents).includes('TEST private provider error'), false)
+      assert.deepEqual(reasons, ['provider-error'])
       assert.equal(rejectedHost.counts().submitted, 1); assert.equal(rejectedHost.counts().interrupted, 0)
     } finally { await rejected.close(); await done }
   }

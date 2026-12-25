@@ -1,3 +1,4 @@
+import type { ProviderFailureReason } from '../../contracts/failure-reason.ts'
 export type OpenCodeV2NativeLogEvent = { id: string; type: string; aggregateID: string; seq: number; data: Readonly<Record<string, unknown>> }
 export type OpenCodeV2NativeMessage = { id: string; type: string; timeCreated: number; data: Readonly<Record<string, unknown>> }
 export type OpenCodeV2NativeTurnCut = Readonly<{
@@ -21,6 +22,8 @@ export type OpenCodeV2NativeToolFact = Readonly<{
 export type OpenCodeV2NativeTurn = Readonly<{
   state: 'unknown' | 'pending' | 'succeeded' | 'failed' | 'cancelled'
   terminalCode?: 'unsupported'
+  /** Only on `failed`: closed reason from the native terminal error type. */
+  failureReason?: ProviderFailureReason
   reason: string; assistantMessageIds: readonly string[]; text: string
   tools: readonly OpenCodeV2NativeToolFact[]
 }>

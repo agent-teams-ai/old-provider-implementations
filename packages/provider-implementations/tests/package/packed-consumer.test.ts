@@ -98,7 +98,7 @@ if (typeof factory !== 'function' || typeof openClaudeSession !== 'function' || 
 type ConsumerSession = Pick<Session, 'submit' | 'observe' | 'interrupt' | 'close'>;
 export type { ConsumerSession };
 import type { CodexApprovalReply, CodexNativeNormalizedEvent } from '@agent-teams/provider-implementations/codex';
-import { createOpenCodeV1DriverFactory, createOpenCodeV2DriverFactory, createOpenCodeV2OwnedSessionClient, createOpenCodeV2CredentialClient, readOpenCodeV2CheckpointSessionId, isCanonicalOpenCodeAscendingMessageId, captureOpenCodeExtraArgs } from '@agent-teams/provider-implementations/opencode';
+import { createOpenCodeV1DriverFactory, createOpenCodeV2DriverFactory, createOpenCodeV2OwnedSessionClient, createOpenCodeV2CredentialClient, readOpenCodeV2CheckpointSessionId, isCanonicalOpenCodeAscendingMessageId, captureOpenCodeExtraArgs, isOpenCodeRequestTimeout, OpenCodeRequestTimeoutError } from '@agent-teams/provider-implementations/opencode';
 import type { OpenCodeV1DriverHost, OpenCodeV2DriverHost, OpenCodeV2TransportConfig, OpenCodeV2OwnedSessionSelection } from '@agent-teams/provider-implementations/opencode';
 if (capturedConfiguration.captureOpenCodeExtraArgs !== captureOpenCodeExtraArgs) throw Error('narrow OpenCode capture retains its original binding');
 const nativeVersion: OpenCodeV2TransportConfig['version'] = '2.1.4';
@@ -109,6 +109,7 @@ const openCodeV1Factory: (host: OpenCodeV1DriverHost) => DriverFactory = createO
 if (typeof openCodeFactory !== 'function') throw Error('OpenCode canonical adapter');
 if (typeof openCodeV1Factory !== 'function') throw Error('OpenCode V1 canonical adapter');
 if (!isCanonicalOpenCodeAscendingMessageId('msg_00000000000100000000000000')) throw Error('OpenCode codec');
+if (!isOpenCodeRequestTimeout(new OpenCodeRequestTimeoutError(1, '/TEST')) || isOpenCodeRequestTimeout(new Error('OpenCode request timed out after 1ms for /TEST'))) throw Error('OpenCode request timeout predicate');
 const unknownUsage: CodexNativeNormalizedEvent = { type: 'usage_updated' };
 if (unknownUsage.inputTokens !== undefined) throw Error('unknown usage');
 if (typeof CodexAppServerClient !== 'function') throw Error('app-server export');

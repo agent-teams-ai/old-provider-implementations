@@ -13,6 +13,8 @@ import type { ClaudeCapturePort } from './capture.ts';
 import { attachmentCompatibility, snapshotAttachmentPort } from '../provider-session-io/attachments.ts';
 import type { AttachmentPort } from '../provider-session-io/attachments.ts';
 import type { ClaudeCommandDescription } from './commands.ts';
+import { captureRestoreSelection, restoredAttachments } from '../provider-session-io/restore-selection.ts';
+import type { RestoreSelection } from '../provider-session-io/restore-selection.ts';
 export const SDK_REVISION = '0.3.305';
 type ClaudeCloseObservation = Readonly<
   { stage: 'custody'; outcome: 'confirmed' | 'unconfirmed' | 'error' } |
@@ -46,6 +48,8 @@ export type ClaudeConfig = {
     /** model-default preserves the Host-selected model, including its [1m] suffix. */
     context?: 'model-default' | 'one-million';
   };
+  /** Earlier model/effort this conversation may be resumed from; never sent to the native process. */
+  restoreSelection?: RestoreSelection<NonNullable<Options['effort']>>;
   subagents?: ClaudeSubagentPort;
   nativeTools: string[];
   autoAllowedTools: string[];
@@ -53,6 +57,8 @@ export type ClaudeConfig = {
   disallowedTools?: readonly string[];
   mcpServers: Record<string, Exclude<McpServerConfig, { type: 'sdk' }>>;
   requiredTools: Record<string, string[]>;
+  /** Host-owned HTTP server under trustedBinding; only its URL and headers may rotate across a restoreSelection resume. */
+  runtimeMcpServer?: string;
   /** A read-only host handshake; no mutation and no model prompt. */
   probe: (signal: AbortSignal) => Promise<boolean>;
   limits: Limits;
@@ -72,7 +78,10 @@ export type ClaudeConfig = {
     confirmStopped: () => Promise<boolean>;
   };
 };
-export type Checkpoint = { version: 1; engine: string; nativeSession: string; compatibility: string };
+const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+export type Checkpoint = { version: 1; engine: string; nativeSession: string; compatibility: string;
+  /** MCP and API route digest; absent on checkpoints written before restoreSelection existed. */
+  connection?: string };
 export function compatibility(config: ClaudeConfig): string {
   const { cwd, accountBinding, configRevision, model, trustedBinding, nativeTools, autoAllowedTools, requiredTools } = config;
   return createHash('sha256').update(JSON.stringify({ cwd, accountBinding, configRevision, model, trustedBinding, nativeTools, autoAllowedTools, requiredTools,
@@ -87,19 +96,43 @@ export function compatibility(config: ClaudeConfig): string {
     ...(config.configNamespace ? { configNamespace: config.configNamespace, home: config.environment.HOME,
       configDirectory: config.environment.CLAUDE_CONFIG_DIR } : {}) })).digest('hex');
 }
+// Environment that decides which API answers. Credentials belong to accountBinding; the Host answers for any other value.
+const apiRoute = /^(ANTHROPIC_([A-Z]+_)*BASE_URL|ANTHROPIC_CUSTOM_HEADERS|ANTHROPIC_FOUNDRY_RESOURCE|ANTHROPIC_VERTEX_PROJECT_ID|CLAUDE_CODE_USE_[A-Z_]+|CLOUD_ML_REGION|VERTEX_REGION_[A-Z0-9_]+|AWS_(DEFAULT_)?REGION|(HTTPS?|ALL|NO)_PROXY)$/iu;
+/**
+ * configRevision used to cover these indirectly. They stay outside `compatibility`, so existing
+ * checkpoints keep restoring under an unchanged selection.
+ */
+export function connectionCompatibility(config: ClaudeConfig): string {
+  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) =>
+    [name, name === config.runtimeMcpServer ? { ...server, url: null, headers: null } : server]);
+  const environment = Object.entries(config.environment).filter(([key]) => apiRoute.test(key)).toSorted(([a], [b]) => a < b ? -1 : 1);
+  return createHash('sha256').update(JSON.stringify({ mcpServers, environment, runtimeMcpServer: config.runtimeMcpServer })).digest('hex');
+}
+/** Same conversation under the Host-proven earlier selection, with the same MCP, API route and context size. */
+export function restoreSelectionCompatible(config: ClaudeConfig, checkpoint: Checkpoint): boolean {
+  const selection = config.restoreSelection;
+  return selection !== undefined && selection.model.endsWith('[1m]') === config.model.endsWith('[1m]') &&
+    checkpoint.connection === connectionCompatibility(config) && checkpoint.compatibility === restoredCompatibility(config, selection);
+}
+function restoredCompatibility(config: ClaudeConfig, selection: NonNullable<ClaudeConfig['restoreSelection']>): string {
+  const { effort: _effort, ...nativeOptions } = config.nativeOptions ?? {};
+  return compatibility({ ...config, configRevision: selection.configRevision, model: selection.model,
+    ...restoredAttachments(config.attachments, selection),
+    ...(config.nativeOptions ? { nativeOptions: { ...nativeOptions, ...(selection.effort === undefined ? {} : { effort: selection.effort }) } } : {}) });
+}
 export function validConfig(c: ClaudeConfig): boolean {
   return !!(c.sessionRef && c.trustedBinding && c.accountBinding && c.configRevision && c.model && isNativeAbsolutePath(c.cwd) &&
     (c.executablePath === undefined || isNativeAbsolutePath(c.executablePath)) &&
     nonempty(c.environment.HOME) && nonempty(c.environment.PATH) &&
     validNamespace(c) && (c.sessionPersistence === undefined || c.sessionPersistence === 'ephemeral') &&
-    validNativeOptions(c.nativeOptions) &&
+    validNativeOptions(c.nativeOptions) && validRestoreSelection(c) &&
     Object.values(c.limits).every((v) => Number.isSafeInteger(v) && v > 0) &&
     !Object.keys(c.environment).some((key) => /^(CLAUDE_CODE_TEAM|CLAUDE_TEAM|CLAUDE_AGENT_TEAMS|CLAUDE_CODE_RESUME|CLAUDE_CODE_CONTINUE)/.test(key)) &&
     validTools(c) && validDisallowedTools(c.disallowedTools) &&
     (!c.toolBinding || (c.toolBinding.matchedToolNames.length > 0 && c.toolBinding.matchedToolNames.every((name) => typeof name === 'string' && !!name) && typeof c.toolBinding.prepare === 'function')) &&
     validCapture(c.capture, c.observeClose) && (c.observeCommands === undefined || typeof c.observeCommands === 'function') &&
     (c.promptSuggestions === undefined || validNativeSuggestionBinding(c.promptSuggestions)) &&
-    Object.keys(c.requiredTools).every((name) => Object.hasOwn(c.mcpServers, name)));
+    Object.keys(c.requiredTools).every((name) => Object.hasOwn(c.mcpServers, name)) && validRuntimeMcpServer(c));
 }
 export function options(c: ClaudeConfig, nativeSession: string, restore: boolean): Options {
   const extraArgs = c.extraArgs ?? [];
@@ -121,7 +154,8 @@ export function readCheckpoint(value: unknown): Checkpoint | undefined {
   if (value === null || typeof value !== 'object') {return undefined;}
   const cp = value as Record<string, unknown>;
   return cp.version === 1 && typeof cp.engine === 'string' && typeof cp.nativeSession === 'string' &&
-    typeof cp.compatibility === 'string' ? { version: 1, engine: cp.engine, nativeSession: cp.nativeSession, compatibility: cp.compatibility } : undefined;
+    typeof cp.compatibility === 'string' ? { version: 1, engine: cp.engine, nativeSession: cp.nativeSession, compatibility: cp.compatibility,
+      ...(typeof cp.connection === 'string' ? { connection: cp.connection } : {}) } : undefined;
 }
 
 /** Pin the caller's private projection once; later caller mutation cannot change a session. */
@@ -132,6 +166,7 @@ export function snapshotConfig(c: ClaudeConfig): ClaudeConfig {
     ...(c.capture ? { capture: Object.freeze({ observe: c.capture.observe, ...(c.capture.observeBatch ? { observeBatch: c.capture.observeBatch } : {}), ...(c.capture.observeBackground ? { observeBackground: c.capture.observeBackground } : {}) }) } : {}),
     ...(c.attachments !== undefined ? { attachments: snapshotAttachmentPort(c.attachments)! } : {}),
     ...(c.nativeOptions ? { nativeOptions: structuredClone(c.nativeOptions) } : {}),
+    ...(c.restoreSelection ? { restoreSelection: captureRestoreSelection(c.restoreSelection, c.attachments)! } : {}),
     ...(c.disallowedTools !== undefined ? { disallowedTools: Object.freeze([...c.disallowedTools]) } : {}),
     ...(c.promptSuggestions ? { promptSuggestions: Object.freeze({ eligible: c.promptSuggestions.eligible.bind(c.promptSuggestions), offer: c.promptSuggestions.offer.bind(c.promptSuggestions) }) } : {}),
     autoAllowedTools: [...c.autoAllowedTools], requiredTools: structuredClone(c.requiredTools),
@@ -169,11 +204,23 @@ function validNativeOptions(value: unknown): boolean {
   return validPermissionOptions(n) &&
     (n.settingSources === undefined || (Array.isArray(n.settingSources) && n.settingSources.every((source: unknown) => listed(source, ['user', 'project', 'local'])))) &&
     validInstructions(n.projectInstructions) &&
-    (n.effort === undefined || listed(n.effort, ['low', 'medium', 'high', 'xhigh', 'max'])) &&
+    (n.effort === undefined || listed(n.effort, efforts)) &&
     (n.fastMode === undefined || typeof n.fastMode === 'boolean') &&
     (n.context === undefined || listed(n.context, ['model-default', 'one-million']));
 }
 
+function validRestoreSelection(c: ClaudeConfig): boolean {
+  const selection = c.restoreSelection;
+  // An earlier effort lives in nativeOptions, so it cannot be compared without them.
+  return selection === undefined || (captureRestoreSelection(selection, c.attachments) !== undefined &&
+    (selection.effort === undefined || (c.nativeOptions !== undefined && listed(selection.effort, efforts))));
+}
+function validRuntimeMcpServer(c: ClaudeConfig): boolean {
+  const name = c.runtimeMcpServer;
+  if (name === undefined) { return true; }
+  return Object.hasOwn(c.mcpServers, name) && 'url' in c.mcpServers[name]! &&
+    Object.hasOwn(c.requiredTools, name) && c.requiredTools[name]!.length > 0;
+}
 function validPermissionOptions(n: Record<string, unknown>): boolean {
   return (n.permissionMode === undefined || listed(n.permissionMode, ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])) &&
     (n.allowDangerouslySkipPermissions === undefined || typeof n.allowDangerouslySkipPermissions === 'boolean') &&

@@ -67,3 +67,40 @@ test('configuration is captured before await and native custody cleanup is indep
   assert.deepEqual(await driver.submit(input()), { ok: false, code: 'unavailable', delivery: 'known-not-sent' })
   assert.deepEqual(await closing, { logicallyClosed: true, cleanup: 'confirmed' })
 })
+
+test('a Host-proven earlier selection resumes the same thread on a new model and effort, and relaxes nothing else', async t => {
+  const original = await context(t)
+  Object.assign(original.config, { turnParams: { effort: 'low', summary: 'auto' }, launchBinding: 'TEST-launch' })
+  const first = await original.factory.open(original.request)
+  const saved = first.driver.checkpoint(); assert(saved.ok); await first.driver.close()
+  const earlier = { configRevision: 'config-1', model: 'TEST-model', effort: 'low' }
+  const reopen = async (change: object, checkpoint: unknown = saved.value) => {
+    const c = await context(t); c.checkpoint(checkpoint)
+    Object.assign(c.config, { configRevision: 'config-2', launchBinding: 'TEST-launch', turnParams: { effort: 'high', summary: 'auto' }, threadParams: { ...c.config.threadParams, model: 'TEST-next' } }, change)
+    return { ...c, opening: () => c.factory.open({ ...c.request, configRevision: 'config-2', checkpointRef: 'TEST-selected' }) }
+  }
+  const next = await reopen({ restoreSelection: earlier }), restored = await next.opening()
+  t.after(() => restored.driver.close())
+  const resume = next.native.writes.find(frame => frame.method === 'thread/resume')?.params as Record<string, unknown>
+  assert.equal(resume.threadId, 'thread-1'); assert.equal(resume.model, 'TEST-next')
+  assert.equal(Object.hasOwn(resume, 'restoreSelection'), false)
+  await restored.driver.submit(input())
+  const turn = next.native.writes.find(frame => frame.method === 'turn/start')?.params as Record<string, unknown>
+  assert.equal(turn.effort, 'high')
+  for (const change of [{}, { restoreSelection: { ...earlier, model: 'other' } }, { restoreSelection: { ...earlier, effort: 'medium' } },
+    { restoreSelection: earlier, launchBinding: 'TEST-other-api' }, { restoreSelection: earlier, accountBinding: 'other' }, { restoreSelection: earlier, trustedBinding: 'other' },
+    { restoreSelection: earlier, threadParams: { ...next.config.threadParams, cwd: '/other' } },
+    { restoreSelection: earlier, threadParams: { ...next.config.threadParams, sandbox: 'danger-full-access' } }]) {
+    const refused = await reopen(change)
+    await assert.rejects(refused.opening(), /checkpoint-incompatible/); assert.equal(refused.native.writes.length, 0)
+  }
+  for (const launchBinding of [undefined, '']) {
+    await assert.rejects((await reopen({ restoreSelection: earlier, launchBinding })).opening(), /invalid-config/)
+  }
+  // A checkpoint written before launchBinding cannot prove the launch, but still restores unchanged.
+  const { launch: _launch, ...older } = saved.value as Record<string, unknown>
+  await assert.rejects((await reopen({ restoreSelection: earlier }, older)).opening(), /checkpoint-incompatible/)
+  const same = await context(t); same.checkpoint(older)
+  Object.assign(same.config, { turnParams: { effort: 'low', summary: 'auto' }, launchBinding: 'TEST-launch' })
+  await (await same.factory.open({ ...same.request, checkpointRef: 'TEST-selected' })).driver.close()
+})

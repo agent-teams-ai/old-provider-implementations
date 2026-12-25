@@ -5,6 +5,7 @@ import { createDriverNative } from './v2-driver-native.ts'
 import type { NativeDriverInput } from './v2-driver-native.ts'
 import { OpenCodeV2DriverOutput } from './v2-driver-output.ts'
 import { projectOpenCodeV2NativeTurn } from './v2-turn-projection.ts'
+import { reportFailureReason } from '../provider-session-io/failure-reason.ts'
 import { terminal } from './v2-projection-helpers.ts'
 import type { OpenCodeV2InputWindowItem } from './input-window-capture.ts'
 
@@ -41,6 +42,7 @@ export function createV2DriverBackend(config: OpenCodeV2DriverConfig, signal: Ab
           const turn = projectOpenCodeV2NativeTurn(cut)
           facts = []; output.accept(cut, turn)
           if (turn.state === 'unknown') {return empty}
+          if (turn.failureReason) {reportFailureReason(config.observeFailure, turn.failureReason)}
           if (turn.state !== 'pending') {return { facts, terminal: turn.state, permissions: [],
             ...(turn.state === 'failed' && turn.terminalCode ? { terminalCode: turn.terminalCode } : {}),
             ...(config.capture ? { observations: turn.tools.map(tool => ({

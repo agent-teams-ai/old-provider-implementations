@@ -5,7 +5,7 @@ import { CodexInputWindowCapture } from './input-window-capture.ts'
 import type { CloseReceipt, Event, EventPayload, FailureCode, Handoff, Input, InteractionReply, Reply, Session } from '@agent-teams/provider-session-contracts'
 import { bounded, deferred, EventFeed } from '../provider-session-io/io.ts'
 import { CodexAppServerClient } from './app-server.ts'
-import { driverCompatibility } from './driver-config.ts'
+import { driverCompatibility, launchCompatibility } from './driver-config.ts'
 import type { CodexDriverCheckpoint, CodexDriverConfig } from './driver-config.ts'
 import { CodexDriverInteractions } from './driver-interactions.ts'
 import { projectDriverEvent } from './driver-output.ts'
@@ -134,8 +134,9 @@ export class CodexDriverSession implements Session {
   }
   checkpoint(): Reply<unknown> {
     if (this.state !== 'open' || !this.client.isOpen() || !this.thread || this.active || this.queued.length || this.control || this.interactions.size) {return failure('unavailable')}
+    const launch = launchCompatibility(this.config)
     return { ok: true, value: { version: 2, engine: 'codex-app-server', nativeThreadId: this.thread.threadId, compatibility: driverCompatibility(this.config),
-      itemOwners: [...this.nativeItemOwners], legacyItemsExhausted: this.legacyItemsExhausted } }
+      itemOwners: [...this.nativeItemOwners], legacyItemsExhausted: this.legacyItemsExhausted, ...(launch === undefined ? {} : { launch }) } }
   }
   close(): Promise<CloseReceipt> {
     if (this.closing) {return this.closing}

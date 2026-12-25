@@ -73,6 +73,42 @@ test('catalog metadata alone, wrong model, tool use, child output, failed result
   }
 });
 
+test('refusal observations identify only the finite predicate and cannot change Boolean results or cleanup', async () => {
+  const cases: [Parameters<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>[0], typeof frames][] = [
+    ['eof', session => frames(session).slice(0, 1)],
+    ['initialization-invalid', session => [{ ...frames(session)[0], tools: ['TEST-private-tool'] }]],
+    ['assistant-invalid', session => { const rows = frames(session); rows[1] = { ...rows[1], message: { model: 'TEST-private-model', content: [] } }; return rows; }],
+    ['result-invalid', session => { const rows = frames(session); rows[2] = { ...rows[2], is_error: true, errors: ['TEST-private-error'] }; return rows; }],
+    ['forbidden-event', session => [{ type: 'auth_status', session_id: session, auth: 'TEST-private-auth' }]],
+  ];
+  for (const [expected, messages] of cases) {
+    const f = new Fixture(), reasons: unknown[] = []; f.messages = messages;
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { reasons.push(reason); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, expected === 'assistant-invalid' ? ['assistant-model', expected] : [expected]); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+    assert.doesNotMatch(JSON.stringify(reasons), /TEST-private|session|modelUsage/);
+  }
+  for (const error of ['authentication_failed', 'billing_error', 'rate_limit', 'invalid_request', 'server_error', 'TEST-private-error']) {
+    const f = new Fixture(), reasons: string[] = [];
+    f.messages = session => { const rows = frames(session); rows[1] = { ...rows[1], error, message: { model: 'TEST-private-model', content: [{ type: 'text', text: 'TEST-private-error-body' }] } }; return rows; };
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { reasons.push(reason); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, [`assistant-api-${error === 'TEST-private-error' ? 'unknown' : error}`, 'assistant-model', 'assistant-invalid']);
+    assert.doesNotMatch(JSON.stringify(reasons), /TEST-private/); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+  }
+  const lost = new Fixture(), reasons: string[] = []; let current = true;
+  lost.messages = session => { current = false; return frames(session); };
+  assert.equal(await probeClaudeModel({ ...config(), canSubmit: () => current,
+    observeRefusal: reason => { reasons.push(reason); } }, undefined, lost.boundary), false);
+  assert.deepEqual(reasons, ['authority-lost']); assert.equal(lost.closed, 1);
+  const positive = new Fixture(), observations: string[] = [];
+  assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { observations.push(reason); } }, undefined, positive.boundary), true);
+  assert.deepEqual(observations, []); assert.equal(positive.closed, 1);
+  for (const observeRefusal of [() => { throw new Error('TEST-private-observer'); }, () => Promise.reject(new Error('TEST-private-observer'))]) {
+    const f = new Fixture(); f.messages = session => [{ ...frames(session)[0], tools: ['TEST-private-tool'] }];
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal }, undefined, f.boundary), false);
+    await setImmediate(); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+  }
+});
+
 test('revoked authority and cancellation during metadata do not hand a model input to SDK', async () => {
   for (const action of ['revoke', 'cancel'] as const) {
     const f = new Fixture(); const selected = config(); const models = deferred<ModelInfo[]>();
@@ -199,5 +235,68 @@ test('deadline seals input admission while original owner cleanup is still pendi
       assert.equal(f.inputs.length, 0); assert.equal(f.closed, 1);
       assert.equal(f.options.abortController?.signal.aborted, true);
     });
+  }
+});
+
+test('a refused probe reports one closed reason and never the native text', async () => {
+  const retry = (session: string, error_status: number | null, error: string) => ({ type: 'system', subtype: 'api_retry', session_id: session, error_status, error });
+  const refusal = (session: string, error: string) => ({ type: 'assistant', session_id: session, parent_tool_use_id: null, error, message: { model: '<synthetic>', content: [{ type: 'text', text: 'TEST-private-body' }] } });
+  const cases: [string[], (session: string) => Record<string, unknown>[]][] = [
+    [['auth'], session => [refusal(session, 'authentication_failed')]],
+    [['provider-error'], session => [{ ...refusal(session, 'authentication_failed'), api_error_status: 403 }]],
+    [['rate-limited'], session => [refusal(session, 'rate_limit')]],
+    [['rate-limited'], session => [refusal(session, 'billing_error')]],
+    [['model-unavailable'], session => [refusal(session, 'model_not_found')]],
+    [['provider-error'], session => [refusal(session, 'TEST-private-code')]],
+    [['network'], session => [retry(session, null, 'unknown'), refusal(session, 'unknown')]],
+    [['provider-error'], session => [retry(session, null, 'unknown'), retry(session, 500, 'server_error'), refusal(session, 'server_error')]],
+    [[], () => [refusal('TEST-foreign', 'authentication_failed')]],
+  ];
+  for (const [expected, extra] of cases) {
+    const f = new Fixture(), reasons: string[] = []; f.messages = session => [frames(session)[0]!, ...extra(session)];
+    assert.equal(await probeClaudeModel({ ...config(), observeFailure: reason => { reasons.push(reason); throw new Error('TEST-private-observer'); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, expected); assert.equal(f.closed, 1);
+  }
+  const recovered = new Fixture(), reasons: string[] = [];
+  recovered.messages = session => { const rows = frames(session); return [rows[0]!, retry(session, 429, 'rate_limit'), ...rows.slice(1)]; };
+  assert.equal(await probeClaudeModel({ ...config(), observeFailure: reason => { reasons.push(reason); } }, undefined, recovered.boundary), true);
+  assert.deepEqual(reasons, []);
+});
+
+test('a probe stops on hopeless native retries and keeps its reason when Host cleanup aborts the same signal', async () => {
+  const retry = (error_status: number | null, error: string, retry_delay_ms: number) => ({ type: 'system', subtype: 'api_retry', error_status, error, retry_delay_ms });
+  for (const [rows, expected] of [
+    [[retry(401, 'authentication_failed', 500), retry(401, 'authentication_failed', 1000)], 'auth'],
+    [[retry(429, 'rate_limit', 60_000)], 'rate-limited'],
+    [[retry(null, 'unknown', 500), retry(null, 'unknown', 16_000)], 'network'],
+  ] as const) {
+    const f = new Fixture(), host = new AbortController(), reasons: string[] = [];
+    // The success after the retries proves the probe did not wait for it.
+    f.messages = session => [frames(session)[0]!, ...rows.map(row => ({ ...row, session_id: session })), ...frames(session).slice(1)];
+    assert.equal(await probeClaudeModel({ ...config(), confirmStopped: async () => { host.abort(); return true; },
+      observeFailure: reason => { reasons.push(reason); } }, host.signal, f.boundary), false);
+    assert.deepEqual(reasons, [expected]);
+  }
+  // One refused attempt may be an expired token; 403 alone is not a bad key.
+  for (const [status, delay] of [[401, 500], [403, 500], [429, 500], [500, 60_000]] as const) {
+    const f = new Fixture();
+    f.messages = session => [frames(session)[0]!, { ...retry(status, status === 429 ? 'rate_limit' : status === 500 ? 'server_error' : 'authentication_failed', delay), session_id: session }, ...frames(session).slice(1)];
+    assert.equal(await probeClaudeModel(config(), undefined, f.boundary), true);
+  }
+});
+
+test('a probe deadline reports the native cause; a caller cancellation reports nothing', async () => {
+  for (const cancel of [false, true]) {
+    const f = new Fixture(), caller = new AbortController(), reasons: string[] = [];
+    const query = f.boundary.query.bind(f.boundary);
+    const boundary: ClaudeModelProbeBoundary = { query: input => { const native = query(input);
+      return { supportedModels: () => native.supportedModels(), close: () => { native.close(); }, async *[Symbol.asyncIterator]() {
+        yield frames(String(input.options.sessionId))[0]; yield { type: 'system', subtype: 'api_retry', session_id: input.options.sessionId, error_status: null, error: 'unknown', retry_delay_ms: 1 };
+        if (cancel) { caller.abort(); }
+        await new Promise(() => {});
+      } }; } };
+    await assert.rejects(probeClaudeModel({ ...config(), timeoutMs: 100, observeFailure: reason => { reasons.push(reason); } }, caller.signal, boundary),
+      cancel ? /claude.probe.cancelled/u : /claude.probe.timeout/u);
+    assert.deepEqual(reasons, cancel ? [] : ['network']);
   }
 });

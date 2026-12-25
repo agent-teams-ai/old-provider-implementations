@@ -66,3 +66,39 @@ test('unsettled tool and unknown finish stay unknown; native aborted error remai
     assert.equal(qualifyOpenCodeV1BoundRequestRejection(value, binding, 'input_A', undefined), null)
   }
 })
+
+test('private payment rejection requires nonretryable 402 and the original bound terminal proof', () => {
+  const value = evidence()
+  Object.assign(value.messages[1]!, { errorName: 'APIError', errorMessage: 'TEST payment refusal', finishReason: null, hasError: true })
+  const failure = { assistantMessageId: 'answer_A', status: 402, isRetryable: false } as const
+  // The private classification does not broaden public recovery outcomes.
+  assert.equal(qualifyOpenCodeV1BoundTerminalProof(value, binding, 'input_A').proof, null)
+  assert.equal(qualifyOpenCodeV1BoundRequestRejection(value, binding, 'input_A', failure)?.outcome, 'error')
+  const negatives: Array<(row: OpenCodeV1TerminalEvidence) => void> = [
+    row => { delete row.authority }, row => { row.authority!.hostKey = 'TEST-other-host' },
+    row => { row.authority!.profileRootKey = 'TEST-other-profile' }, row => { row.authority!.runId = 'TEST-other-run' },
+    row => { row.authority!.projectPath = '/TEST/other-project' }, row => { row.sessionId = 'session_B' },
+    row => { row.messageSessionIds[1] = 'session_B' }, row => { row.messages[0]!.id = 'input_B' },
+    row => { row.messages[1]!.parentId = 'input_B' }, row => { row.messages[1]!.id = 'answer_B' },
+    row => { row.messages[1]!.completedAt = null }, row => { row.messages[1]!.completedAt = 1 },
+    row => { row.messages[1]!.hasError = false }, row => { row.messages[1]!.errorName = 'MessageAbortedError' },
+    row => { row.messages[1]!.finishReason = 'stop' }, row => { row.complete = false },
+    row => { row.interactionsSettled = false }, row => { row.messages[1]!.toolCalls.push({
+      callId: 'TEST-tool', toolName: 'TEST', title: null, status: 'running', input: {}, output: null,
+      outputText: null, outputPreview: null, startedAt: 2, completedAt: null, isError: false,
+    }) },
+  ]
+  for (const alter of negatives) {
+    const changed = structuredClone(value); alter(changed)
+    assert.equal(qualifyOpenCodeV1BoundRequestRejection(changed, binding, 'input_A', failure), null)
+  }
+  type Failure = Parameters<typeof qualifyOpenCodeV1BoundRequestRejection>[3]
+  for (const isRetryable of [true, undefined, null, 'false', 0]) {
+    const invalid = { ...failure, isRetryable } as unknown as Failure
+    assert.equal(qualifyOpenCodeV1BoundRequestRejection(value, binding, 'input_A', invalid), null)
+  }
+  for (const status of ['402', 429, 500, 502, 503]) {
+    const invalid = { ...failure, status } as unknown as Failure
+    assert.equal(qualifyOpenCodeV1BoundRequestRejection(value, binding, 'input_A', invalid), null)
+  }
+})

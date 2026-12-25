@@ -75,7 +75,7 @@ test('native subprocess supports ordered turns, immutable queued input and disti
   const started = native.writes.filter(frame => frame.method === 'turn/start')
   assert.deepEqual((started[1]!.params as Record<string, unknown>).input, input('original second').input)
   await native.command({ kind: 'finish', ...b, status: 'failed' })
-  assert.deepEqual(await second.completed, { ...b, outcome: 'failed' })
+  assert.deepEqual(await second.completed, { ...b, outcome: 'failed', failureReason: 'provider-error' })
   assert.deepEqual(events.filter(entry => entry.turnId === a.turnId && ['assistant_text', 'usage_updated', 'turn_completed'].includes(entry.event.type)).map(entry => entry.event), [
     { type: 'assistant_text', itemId: 'answer', text: 'PONG!' },
     { type: 'usage_updated', inputTokens: 0 }, { type: 'turn_completed', turnId: a.turnId },
@@ -379,7 +379,7 @@ test('conflicting direct/nested native identities cannot finish a turn or establ
   await native.waitFor(value => value.event === 'wire' && (value.message as Record<string, unknown>)?.id === 'conflicting-item')
   assert.equal(calls, 0)
   await native.command({ kind: 'finish', ...ref, status: 'failed' })
-  assert.deepEqual(await submission.completed, { ...ref, outcome: 'failed' })
+  assert.deepEqual(await submission.completed, { ...ref, outcome: 'failed', failureReason: 'provider-error' })
 })
 
 

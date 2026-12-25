@@ -311,3 +311,70 @@ test('malformed or foreign metadata, unknown notifications and metadata-looking 
   assert.deepEqual(request.counts(), { launches: 1, disposals: 1 })
   assert.equal(request.native.writes.filter(row => row.method === 'turn/start').length, 1)
 })
+
+test('a failed native turn reports one closed reason and never the native text', async t => {
+  for (const [codexErrorInfo, expected] of [
+    ['unauthorized', 'auth'], ['usageLimitExceeded', 'rate-limited'], ['rateLimitExceeded', 'rate-limited'],
+    [{ responseStreamDisconnected: { httpStatusCode: null } }, 'network'], [{ httpConnectionFailed: { httpStatusCode: 401 } }, 'auth'],
+    [{ responseTooManyFailedAttempts: { httpStatusCode: 429 } }, 'rate-limited'], [{ responseStreamConnectionFailed: { httpStatusCode: 404 } }, 'model-unavailable'],
+    ['badRequest', 'provider-error'], [undefined, 'provider-error'],
+  ] as const) {
+    const s = await setup(t), reasons: string[] = []
+    s.config.observeFailure = reason => { reasons.push(reason) }
+    const pending = probeCodexModel(s.config); await s.started()
+    await s.native.command({ kind: 'notify', method: 'turn/completed', params: { threadId: 'TEST-thread',
+      turn: { id: 'turn-1', status: 'failed', error: { message: 'TEST-private-body', codexErrorInfo } } } })
+    assert.equal(await pending, false); assert.deepEqual(reasons, [expected])
+  }
+})
+
+test('a probe that ends on its deadline reports the cause of the native retries', async t => {
+  const s = await setup(t), reasons: string[] = []
+  s.config.timeoutMs = 300; s.config.observeFailure = reason => { reasons.push(reason) }
+  const pending = probeCodexModel(s.config); const refused = assert.rejects(pending, /codex.probe.timeout/); await s.started()
+  await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true,
+    error: { message: 'TEST-private-body', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } })
+  await refused; assert.deepEqual(reasons, ['network'])
+})
+
+test('a refused key ends the probe on its second native retry, and Host cleanup aborting the same signal keeps the reason', async t => {
+  const s = await setup(t), host = new AbortController(), reasons: string[] = [], launch = s.config.launch
+  s.config.timeoutMs = 20_000; s.config.observeFailure = reason => { reasons.push(reason) }
+  s.config.launch = request => { const owned = launch(request); return { transport: owned.transport, dispose() { host.abort(); return owned.dispose() } } }
+  const pending = probeCodexModel(s.config, host.signal); await s.started()
+  // A later generic error must not hide the specific cause.
+  for (const codexErrorInfo of ['unauthorized', 'unauthorized', 'other']) {
+    await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: 'TEST-private-body', codexErrorInfo } } })
+  }
+  assert.equal(await pending, false); assert.deepEqual(reasons, ['auth'])
+})
+
+test('a specific native cause survives a later generic error and failed turn', async t => {
+  const s = await setup(t), reasons: string[] = []
+  s.config.observeFailure = reason => { reasons.push(reason) }
+  const pending = probeCodexModel(s.config); await s.started()
+  for (const codexErrorInfo of ['usageLimitExceeded', 'other']) {
+    await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: false, error: { message: 'TEST-private-body', codexErrorInfo } } })
+  }
+  await s.finish('', 'failed')
+  assert.equal(await pending, false); assert.deepEqual(reasons, ['rate-limited'])
+})
+
+test('a request that recovers after native retries and the HTTPS fallback verifies access', async t => {
+  // Limited retries never end the probe, whatever a proxy answered to the WebSocket upgrade.
+  for (const info of [{ responseStreamDisconnected: { httpStatusCode: null } }, { responseStreamDisconnected: { httpStatusCode: 401 } }, { responseStreamDisconnected: { httpStatusCode: 404 } }]) {
+    const s = await setup(t), reasons: string[] = []
+    s.config.observeFailure = reason => { reasons.push(reason) }
+    const pending = probeCodexModel(s.config); await s.started()
+    for (const attempt of [2, 3, 4, 5]) {
+      await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: `Reconnecting... ${attempt}/5`, codexErrorInfo: info } } })
+    }
+    await s.native.command({ kind: 'notify', method: 'warning', params: { threadId: 'TEST-thread', message: 'TEST fallback to HTTPS' } })
+    await s.finish()
+    assert.equal(await pending, true); assert.deepEqual(reasons, [])
+  }
+  const s = await setup(t), pending = probeCodexModel(s.config); await s.started()
+  await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: 'Reconnecting... waiting for network', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } })
+  await s.finish()
+  assert.equal(await pending, true)
+})

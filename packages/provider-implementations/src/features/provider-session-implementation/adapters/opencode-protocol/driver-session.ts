@@ -8,6 +8,20 @@ import type { DriverPermission, DriverProtocol, DriverSessionConfig, DriverTurn 
 import { executionWasNotSubmitted } from './v2-failures.ts'
 import { AttachmentFailure, inputFingerprint, prepareAttachments, snapshotInput, validCanonicalInput, validateAttachments } from '../provider-session-io/attachments.ts'
 
+/**
+ * driver-session.ts serializes provider inputs and preserves their original
+ * native attribution through observation, interaction replies and session close.
+ * The consumer owns durable outcomes; this adapter emits a terminal event only
+ * after its protocol supplies the corresponding native proof. Process cleanup
+ * alone therefore cannot convert an accepted input into a cancelled outcome.
+ *
+ * Close stops new admissions before interrupting an already handed-off original.
+ * The existing observer retains that turn until it proves a terminal result or
+ * exhausts the original-work close budget. Queued inputs stay known not sent,
+ * uncertain outcomes remain unknown, and physical cleanup is confirmed separately
+ * after original observation and protocol work have stopped.
+ */
+
 const closeFailureChannel = channel('agent-teams:opencode-v2:driver-close-failed')
 const failure = (code: FailureCode, unsent = false) => ({ ok: false as const, code, ...(unsent ? { delivery: 'known-not-sent' as const } : {}) })
 const handoff = (input: Input) => ({ ok: true as const, value: { inputId: input.inputId, operationRef: input.operationRef,
@@ -15,7 +29,15 @@ const handoff = (input: Input) => ({ ok: true as const, value: { inputId: input.
 type Pending = { capture?: OpenCodeInputWindowCapture; input: Input; nativeId: string; done: ReturnType<typeof deferred<ReturnType<typeof handoff> | ReturnType<typeof failure>>>; handed: boolean; preparing: boolean; interactionsRevoked: boolean; interactionAbort: AbortController; turn?: DriverTurn }
 type Interaction = { permission: DriverPermission; owner: Pending; answering: boolean }
 
-/** Volatile bounded native-session consumer. Runtime owns durable operations and recovery. */
+/**
+ * OpenCodeDriverSession consumes one captured native session and serializes its
+ * public input handoffs. The Runtime remains responsible for durable records,
+ * authority and recovery. Observations carry each original input and operation
+ * reference, including terminal facts published while Close has already blocked
+ * new admissions. Concurrent Close callers share one operation and one receipt;
+ * they cannot create additional native interruption requests or replace an
+ * uncertain original with queued work.
+ */
 export class OpenCodeDriverSession implements Session {
   readonly sessionRef: string
   private readonly config: DriverSessionConfig
@@ -26,7 +48,8 @@ export class OpenCodeDriverSession implements Session {
   private readonly interactions = new Map<string, Interaction>()
   private readonly settledInteractions = new Set<string>()
   private active: Pending | undefined
-  private state: 'open' | 'unavailable' | 'closed' = 'open'
+  // Closing blocks new public work while the original observer may still settle its captured input.
+  private state: 'open' | 'closing' | 'unavailable' | 'closed' = 'open'
   private wakeup = deferred<void>()
   private readonly loop: Promise<void>
   private closing: Promise<CloseReceipt> | undefined
@@ -109,9 +132,31 @@ export class OpenCodeDriverSession implements Session {
     return { ok: true, value: { version: 1, engine: this.config.engine, nativeSessionId: this.config.nativeSessionId,
       compatibility: this.config.compatibility } }
   }
+  /**
+   * close retires new admissions and settles only the captured handed-off input
+   * before disposing this session. The first call owns the close operation;
+   * subsequent calls observe the same receipt without issuing another interrupt.
+   * A prior interrupt is reused, and queued inputs remain known not sent.
+   *
+   * Native terminal observation shares the existing original-work budget with
+   * accepted controls and the observer loop. Failure to obtain that proof keeps
+   * the input unknown. Physical cleanup still uses its separate original steps
+   * and cannot supply an input outcome by itself.
+   */
   close(): Promise<CloseReceipt> {
     if (this.closing) {return this.closing}
-    this.seal('unknown'); this.state = 'closed'; this.abort.abort(); this.wake()
+    const pending = this.active, interrupted = pending?.interactionsRevoked === true, control = this.control
+    if (this.state === 'open') this.state = 'closing'
+    // Close owns the captured original only; queued admissions cannot become a
+    // second native input while the original terminal observation is settling.
+    for (const item of this.queued.splice(0)) item.done.resolve(failure('unknown', true))
+    if (pending) { pending.interactionsRevoked = true; pending.interactionAbort.abort() }
+    this.interactions.clear()
+    // No handed-off original can yield a terminal proof; preserve immediate
+    // revocation for empty sessions and an uncertain queue callback still running.
+    if (!pending?.handed || !pending.turn) {
+      this.seal('unknown'); this.state = 'closed'; this.abort.abort(); this.wake()
+    }
     this.closing = (async () => {
       let stage: 'original-work' | 'protocol-dispose' | 'confirm-stopped' = 'original-work'
       const observeFailure = (outcome: 'threw' | 'unconfirmed'): void => {
@@ -125,8 +170,33 @@ export class OpenCodeDriverSession implements Session {
           closeFailureChannel.publish(Object.freeze({ stage, outcome, trustedBinding }))
         } catch { /* Passive producer diagnostics cannot replace the original close receipt. */ }
       }
+      const deadline = Date.now() + this.config.limits.timeoutMs
+      // remaining shares one original-work deadline across control settlement,
+      // terminal observation and loop shutdown. Exhaustion fails closed instead
+      // of restarting the allowance for the next awaited operation.
+      const remaining = () => {
+        const budget = deadline - Date.now()
+        if (budget <= 0) throw new Error('original_close_deadline')
+        return budget
+      }
       try {
-        await bounded(Promise.all([this.loop, this.control, ...this.replies]), this.config.limits.timeoutMs)
+        try {
+          await bounded(Promise.all([control, ...this.replies]), remaining())
+          if (pending?.handed && pending.turn && this.canObserveOriginal(pending)) {
+            // A previous public interrupt owns its one native mutation. Only a
+            // previously uninterrupted original receives the close-owned interrupt.
+            if (!interrupted && !this.knownTerminal) await bounded(pending.turn.interrupt(), remaining())
+            while (this.canObserveOriginal(pending)) await bounded(this.wakeup.promise, remaining())
+          }
+        } catch {
+          // Failed interruption supplies no input outcome. Revoke the observer
+          // and still attempt ordinary cleanup within the remaining work budget.
+        } finally {
+          // Whether terminal proof arrived or not, stop observation before
+          // physical cleanup; the seal preserves uncertainty instead of replaying.
+          this.seal('unknown'); this.state = 'closed'; this.abort.abort(); this.wake()
+        }
+        await bounded(this.loop, remaining())
         stage = 'protocol-dispose'
         await bounded(this.protocol.dispose(), this.config.limits.timeoutMs)
         stage = 'confirm-stopped'
@@ -184,23 +254,40 @@ export class OpenCodeDriverSession implements Session {
     pending.done.resolve(failure(error.code, true)); pending.interactionAbort.abort()
     if (this.active === pending) { this.active = undefined } this.wake(); return true
   }
+  /**
+   * poll publishes native observations for the exact handed-off input until its
+   * protocol proves a terminal outcome or its original turn deadline expires.
+   * Close may retire admission while this observation remains active, so public
+   * openness does not decide whether a captured terminal can still be recorded.
+   * Terminal capture finishes before the result event, and releasing the active
+   * original wakes a Close waiter without admitting another queued input.
+   *
+   * A read that throws seals the original as unknown. A protocol may instead
+   * answer an empty snapshot when it could not confirm a cut: V1 does so for a
+   * mismatched cut and for at most two consecutive GET-only cuts that ended in
+   * the client's own request timeout. Such re-reads never repeat a native
+   * mutation, and none starts after this unchanged turn deadline.
+   */
   private async poll(pending: Pending, turn: DriverTurn): Promise<void> {
     const deadline = Date.now() + this.config.limits.timeoutMs
-    while (this.isOpen() && this.active === pending) {
+    while (this.canObserveOriginal(pending)) {
       if (Date.now() >= deadline) { this.seal('unknown'); return }
       const snapshot = await turn.read()
-      if (!this.isOpen() || this.active !== pending) {return}
+      if (!this.canObserveOriginal(pending)) {return}
       const terminalCode = snapshot.terminal === 'failed' && snapshot.terminalCode === 'unsupported' ? 'unsupported' as const : undefined
       this.knownTerminal = snapshot.terminal ? { kind: 'result', outcome: snapshot.terminal, sessionRef: this.sessionRef,
         inputId: pending.input.inputId, operationRef: pending.input.operationRef, ...(terminalCode ? { code: terminalCode } : {}) } : undefined
       for (const fact of snapshot.facts) {this.emit(fact, pending)}
-      if (!this.isOpen()) {return}
+      if (!this.canObserveOriginal(pending)) {return}
       if (snapshot.terminal) {
         pending.interactionsRevoked = true; pending.interactionAbort.abort()
         await pending.capture?.after(turn.nativeInputId, snapshot.terminal, snapshot.observations ?? [])
-        if (!this.isOpen() || this.active !== pending) {return}
+        if (!this.canObserveOriginal(pending)) {return}
         this.emit({ kind: 'result', outcome: snapshot.terminal, ...(terminalCode ? { code: terminalCode } : {}) }, pending)
         this.knownTerminal = undefined; this.interactions.clear(); if (this.active === pending) {this.active = undefined}
+        // Terminal publication releases the close waiter; it never admits a
+        // queued input because Close already retired the public admission state.
+        this.wake()
         return
       }
       if (!this.control && !pending.interactionsRevoked) {this.admitPermissions(snapshot.permissions, pending)}
@@ -224,8 +311,16 @@ export class OpenCodeDriverSession implements Session {
       this.seal('output-limit', event.kind === 'result' ? { ...event, code: 'output-limit' } : undefined)
     }
   }
+  /**
+   * seal retires the active original and queued submissions when observation can
+   * no longer establish a safe continuation. It also accepts the closing state,
+   * because a failed close-owned interrupt must retain the same uncertainty as
+   * a failed public operation. A supplied terminal fact survives output limits;
+   * otherwise an accepted original stays unknown, and queued originals remain
+   * known not sent. The wakeup releases observers waiting for that disposition.
+   */
   private seal(code: FailureCode, knownTerminal?: Extract<Event, { kind: 'result' }>): void {
-    if (!this.isOpen()) {return}
+    if (this.state !== 'open' && this.state !== 'closing') {return}
     this.state = 'unavailable'
     const pending = this.active; this.active = undefined
     if (pending) {
@@ -237,6 +332,14 @@ export class OpenCodeDriverSession implements Session {
     } else {this.feed.finishWith({ kind: 'diagnostic', code, sessionRef: this.sessionRef })}
     for (const item of this.queued.splice(0)) {item.done.resolve(failure(code, true))}
     this.interactions.clear(); this.wake()
+  }
+  /**
+   * canObserveOriginal keeps only the captured input observable during Close.
+   * Public methods still require the open admission state, so settling this
+   * original never authorizes another submission or an interaction reply.
+   */
+  private canObserveOriginal(pending: Pending): boolean {
+    return (this.state === 'open' || this.state === 'closing') && this.active === pending
   }
   private isOpen(): boolean { return this.state === 'open' }
   private hasControl(): boolean { return this.control !== undefined }

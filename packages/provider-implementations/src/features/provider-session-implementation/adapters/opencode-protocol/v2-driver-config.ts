@@ -11,6 +11,7 @@ import type { Limits, OpenConfig } from '@agent-teams/provider-session-contracts
 import type { OpenCodeV2TransportConfig } from './v2-execution-transport.ts'
 import { attachmentCompatibility, snapshotAttachmentPort } from '../provider-session-io/attachments.ts'
 import type { AttachmentPort } from '../provider-session-io/attachments.ts'
+import type { ProviderFailureObserver } from '../../contracts/failure-reason.ts'
 import { snapshotV2MediaReceipt, V2_MEDIA_MIMES } from './v2-media.ts'
 import type { OpenCodeV2MediaReceipt } from './v2-media.ts'
 
@@ -27,6 +28,8 @@ export type OpenCodeV2DriverConfig = Omit<OpenCodeV2TransportConfig, 'deadline' 
   attachments?: AttachmentPort
   /** Optional private packaged-child attestation for native image normalization. */
   mediaReceipt?: OpenCodeV2MediaReceipt
+  /** Passive closed reason of a failed native turn, reported before its result event. */
+  observeFailure?: ProviderFailureObserver
   /** Read-only host/package/MCP/model/custody qualification for this exact binding. */
   probe: (signal: AbortSignal) => Promise<boolean>
   /** Confirms this owned execution stopped; never stops a shared host. */
@@ -80,6 +83,7 @@ export function snapshotDriverConfig(config: OpenCodeV2DriverConfig, request: Op
     || !isCanonicalOpenCodeV2LoopbackEndpoint(captured.endpoint)
     || !isV2ExecutionVersion(captured.version)
     || typeof captured.readPassword !== 'function' || typeof captured.probe !== 'function' || typeof captured.confirmStopped !== 'function'
+    || captured.observeFailure !== undefined && typeof captured.observeFailure !== 'function'
     || captured.beforeRequest !== undefined && typeof captured.beforeRequest !== 'function'
     || ['queuedInputs', 'inputBytes', 'outputBytes', 'outputEvents', 'pendingInteractions', 'timeoutMs'].some(key => { const value = captured.limits[key as keyof Limits]; return !Number.isSafeInteger(value) || value <= 0 })
     || !['tenantId', 'projectId', 'sessionId', 'generation'].every(key => captured.binding[key as keyof typeof captured.binding] === request[key as keyof typeof captured.binding]))

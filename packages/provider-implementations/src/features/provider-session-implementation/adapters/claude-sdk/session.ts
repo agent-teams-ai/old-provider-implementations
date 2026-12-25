@@ -3,7 +3,7 @@ import { decodeClaudePromptSuggestion } from '../../../native-prompt-suggestions
 import { eligibleNativeInput, offerNativeSuggestion } from '../../../native-prompt-suggestions/core/policy.ts';
 import type { CanUseTool, Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { CloseReceipt, Event, EventPayload, FailureCode, Handoff, Input, InteractionReply, Reply, Session } from '@agent-teams/provider-session-contracts';
-import { compatibility, options, SDK_REVISION } from './config.ts';
+import { compatibility, connectionCompatibility, options, SDK_REVISION } from './config.ts';
 import type { ClaudeConfig } from './config.ts';
 import { toolBindingHook } from './tool-binding.ts';
 import type { ForegroundToolOwner } from './tool-binding.ts';
@@ -198,7 +198,8 @@ export class ClaudeSession implements Session {
   checkpoint(): Reply<unknown> {
     if (this.config.sessionPersistence === 'ephemeral') {return fail('unsupported');}
     if (this.active || this.queued.length || this.control || this.failure) {return fail('unavailable');}
-    return { ok: true, value: { version: 1, engine: SDK_REVISION, nativeSession: this.nativeSession, compatibility: compatibility(this.config) } };
+    return { ok: true, value: { version: 1, engine: SDK_REVISION, nativeSession: this.nativeSession, compatibility: compatibility(this.config),
+      connection: connectionCompatibility(this.config) } };
   }
   close(): Promise<CloseReceipt> {
     if (this.closing) {return this.closing;}
