@@ -31,6 +31,7 @@ export type { CodexDriverConfig } from './adapters/codex-protocol/driver-config.
 
 export { OpenCodeClientFactory } from './adapters/opencode-protocol/OpenCodeClientFactory.ts'
 export type { OpenCodeClient, OpenCodeClientRequestContext } from './adapters/opencode-protocol/OpenCodeClientFactory.ts'
+export { isOpenCodeRequestTimeout, OpenCodeRequestTimeoutError } from './adapters/opencode-protocol/http-request.ts'
 export { bindOpenCodeSession } from './adapters/opencode-protocol/bound-session.ts'
 export {
   normalizeOpenCodeSseEvent, readOpenCodeSseEndpoint,

@@ -73,6 +73,42 @@ test('catalog metadata alone, wrong model, tool use, child output, failed result
   }
 });
 
+test('refusal observations identify only the finite predicate and cannot change Boolean results or cleanup', async () => {
+  const cases: [Parameters<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>[0], typeof frames][] = [
+    ['eof', session => frames(session).slice(0, 1)],
+    ['initialization-invalid', session => [{ ...frames(session)[0], tools: ['TEST-private-tool'] }]],
+    ['assistant-invalid', session => { const rows = frames(session); rows[1] = { ...rows[1], message: { model: 'TEST-private-model', content: [] } }; return rows; }],
+    ['result-invalid', session => { const rows = frames(session); rows[2] = { ...rows[2], is_error: true, errors: ['TEST-private-error'] }; return rows; }],
+    ['forbidden-event', session => [{ type: 'auth_status', session_id: session, auth: 'TEST-private-auth' }]],
+  ];
+  for (const [expected, messages] of cases) {
+    const f = new Fixture(), reasons: unknown[] = []; f.messages = messages;
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { reasons.push(reason); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, expected === 'assistant-invalid' ? ['assistant-model', expected] : [expected]); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+    assert.doesNotMatch(JSON.stringify(reasons), /TEST-private|session|modelUsage/);
+  }
+  for (const error of ['authentication_failed', 'billing_error', 'rate_limit', 'invalid_request', 'server_error', 'TEST-private-error']) {
+    const f = new Fixture(), reasons: string[] = [];
+    f.messages = session => { const rows = frames(session); rows[1] = { ...rows[1], error, message: { model: 'TEST-private-model', content: [{ type: 'text', text: 'TEST-private-error-body' }] } }; return rows; };
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { reasons.push(reason); } }, undefined, f.boundary), false);
+    assert.deepEqual(reasons, [`assistant-api-${error === 'TEST-private-error' ? 'unknown' : error}`, 'assistant-model', 'assistant-invalid']);
+    assert.doesNotMatch(JSON.stringify(reasons), /TEST-private/); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+  }
+  const lost = new Fixture(), reasons: string[] = []; let current = true;
+  lost.messages = session => { current = false; return frames(session); };
+  assert.equal(await probeClaudeModel({ ...config(), canSubmit: () => current,
+    observeRefusal: reason => { reasons.push(reason); } }, undefined, lost.boundary), false);
+  assert.deepEqual(reasons, ['authority-lost']); assert.equal(lost.closed, 1);
+  const positive = new Fixture(), observations: string[] = [];
+  assert.equal(await probeClaudeModel({ ...config(), observeRefusal: reason => { observations.push(reason); } }, undefined, positive.boundary), true);
+  assert.deepEqual(observations, []); assert.equal(positive.closed, 1);
+  for (const observeRefusal of [() => { throw new Error('TEST-private-observer'); }, () => Promise.reject(new Error('TEST-private-observer'))]) {
+    const f = new Fixture(); f.messages = session => [{ ...frames(session)[0], tools: ['TEST-private-tool'] }];
+    assert.equal(await probeClaudeModel({ ...config(), observeRefusal }, undefined, f.boundary), false);
+    await setImmediate(); assert.equal(f.closed, 1); assert.equal(f.inputs.length, 1);
+  }
+});
+
 test('revoked authority and cancellation during metadata do not hand a model input to SDK', async () => {
   for (const action of ['revoke', 'cancel'] as const) {
     const f = new Fixture(); const selected = config(); const models = deferred<ModelInfo[]>();

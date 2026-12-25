@@ -1,12 +1,36 @@
+import { createHash } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { DriverProtocol } from './driver-protocol.ts'
 import type { OpenCodeV1DriverConfig } from './v1-driver-config.ts'
+import { isOpenCodeRequestTimeout } from './http-request.ts'
 import { buildOpenCodeRuntimePromptMessageId, getGreatestOpenCodePromptOrderingMessageId } from './OpenCodeMessageIds.ts'
 import { createV1DriverWire, v1NotSubmitted } from './v1-driver-wire.ts'
 import { readV1Window } from './v1-native-read.ts'
 import { readV1DriverCut, verifyV1Session } from './v1-driver-cut.ts'
 import { createV1DriverOutput } from './v1-driver-output.ts'
 import { assertSerializedAttachments } from '../provider-session-io/attachments.ts'
+
+/**
+ * MAX_OBSERVATION_READ_TIMEOUTS bounds consecutive turn observations that end in
+ * the client's own request timeout. Each such observation is a GET-only cut with
+ * no native effect, so the observer may read it again on its next tick instead of
+ * retiring the session. Two cover a transient Host event-loop stall that spans
+ * adjacent ticks; the third consecutive timeout still leaves the input unknown,
+ * so a hung native server costs at most two more endpoint budgets before failing.
+ * The observer's original turn deadline is unchanged and bounds every re-read.
+ */
+const MAX_OBSERVATION_READ_TIMEOUTS = 2
+const toleratedReadChannel = channel('agent-teams:opencode-v1:observation-read-tolerated')
+
+/** Passive counts and a binding digest only; never native text, paths or error messages. */
+function publishToleratedRead(config: OpenCodeV1DriverConfig, consecutiveTimeouts: number, timeoutMs: number): void {
+  try {
+    if (!toleratedReadChannel.hasSubscribers) {return}
+    toleratedReadChannel.publish(Object.freeze({ bindingDigest: createHash('sha256').update(config.trustedBinding).digest('hex'),
+      generation: config.binding.generation, consecutiveTimeouts, maxTolerated: MAX_OBSERVATION_READ_TIMEOUTS, timeoutMs }))
+  } catch { /* Passive diagnostics cannot replace the tolerated observation. */ }
+}
 
 export function createV1DriverBackend(config: OpenCodeV1DriverConfig, signal: AbortSignal): DriverProtocol {
   const wire = createV1DriverWire(config, signal)
@@ -52,10 +76,22 @@ export function createV1DriverBackend(config: OpenCodeV1DriverConfig, signal: Ab
         return id
       })
       const output = createV1DriverOutput()
+      let consecutiveReadTimeouts = 0
       return {
         nativeInputId: nativeInputID,
         async read() {
-          const cut = await wire.use((client, questions) => readV1DriverCut(client, questions, config, nativeInputID, text))
+          let cut: Awaited<ReturnType<typeof readV1DriverCut>>
+          try { cut = await wire.use((client, questions) => readV1DriverCut(client, questions, config, nativeInputID, text)) }
+          catch (error) {
+            // Only this client's own deadline on the GET-only observation cut is
+            // tolerated, as an unconfirmed cut. Resets, transport failures, the
+            // wire's own `use()` deadline and lifetime cancellation keep failing
+            // the turn as before.
+            if (!isOpenCodeRequestTimeout(error) || signal.aborted || ++consecutiveReadTimeouts > MAX_OBSERVATION_READ_TIMEOUTS) {throw error}
+            publishToleratedRead(config, consecutiveReadTimeouts, error.timeoutMs)
+            return { facts: [], permissions: [] }
+          }
+          consecutiveReadTimeouts = 0
           if (!cut) {return { facts: [], permissions: [] }}
           for (const permission of cut.permissions) {turns.set(permission.requestId, { id: nativeInputID, text })}
           return { facts: output(cut), terminal: cut.terminal, ...(cut.terminalCode ? { terminalCode: cut.terminalCode } : {}), permissions: cut.permissions,

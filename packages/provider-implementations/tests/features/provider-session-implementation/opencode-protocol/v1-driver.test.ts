@@ -6,6 +6,9 @@ import { createOpenCodeV1DriverFactory, readOpenCodeV1CheckpointSessionId } from
 import type { OpenCodeV1DriverConfig } from '../../../../src/opencode.ts'
 import { v1Peer } from './v1-driver-peer.ts'
 import { artifact, attachedInput, attachmentPort } from '../provider-session-io/attachment-support.ts'
+import { OpenCodeClientFactory } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/OpenCodeClientFactory.ts'
+import { readV1DriverCut } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/v1-driver-cut.ts'
+import type { OpenCodeMessage } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/types.ts'
 const request: OpenConfig = { tenantId: 'TEST-tenant', projectId: 'TEST-project', sessionId: 'TEST-session', generation: 1, configRevision: 'TEST-r1', requiredCapabilities: ['text'] }
 function configuration(host: Awaited<ReturnType<typeof v1Peer>>): OpenCodeV1DriverConfig {
   return { endpoint: host.endpoint, workspacePath: host.directory, nativeSessionId: host.nativeSessionId, version: '1.18.34',
@@ -130,6 +133,88 @@ test('V1 native ToolStateError preserves its error text without an output field'
       assert.equal(rejectedHost.submittedIds.length, 1); assert.equal(rejectedHost.aborted.length, 0)
     } finally { await rejected.close(); await observed.done }
   }
+})
+
+test('V1 completed nonretryable payment refusal settles its original HTTP input once without unsupported', async t => {
+  const host = await v1Peer(); host.hold(); t.after(host.close)
+  const c = configuration(host); c.version = '1.19.4'; c.limits = { ...c.limits, timeoutMs: 800 }
+  const { driver } = await factory(c).open(request), { events, done } = observe(driver)
+  try {
+    assert.equal((await driver.submit({ inputId: 'TEST-payment', operationRef: 'TEST-payment-op', content: 'TEST payment refusal' })).ok, true)
+    host.complete()
+    const latest = host.messages.at(-1)!
+    latest.info.error = { name: 'APIError', data: { statusCode: 402, isRetryable: false, message: 'TEST private payment detail' } }
+    delete latest.info.finish
+    await until(() => events.some(event => event.kind === 'result'))
+    assert.deepEqual(events.filter(event => event.kind === 'result'), [{
+      kind: 'result', outcome: 'failed', sessionRef: request.sessionId,
+      inputId: 'TEST-payment', operationRef: 'TEST-payment-op',
+    }])
+    assert.equal(JSON.stringify(events).includes('TEST private payment detail'), false)
+    assert.equal(host.submittedIds.length, 1); assert.equal(host.aborted.length, 0)
+    assert.equal((await driver.submit({ inputId: 'TEST-next', operationRef: 'TEST-next-op', content: 'TEST next input' })).ok, true)
+    host.complete(); await until(() => events.filter(event => event.kind === 'result').length === 2)
+    assert.deepEqual(events.filter(event => event.kind === 'result').map(event => [event.inputId, event.outcome]),
+      [['TEST-payment', 'failed'], ['TEST-next', 'succeeded']])
+    assert.equal(host.submittedIds.length, 2)
+  } finally { await driver.close(); await done }
+})
+
+test('V1 payment refusal needs exact retry, current input, stable reads and settled idle evidence', async t => {
+  const host = await v1Peer(); t.after(host.close)
+  const c = configuration(host), client = new OpenCodeClientFactory().create(host.endpoint)
+  const inputId = 'msg_TESTpayment', text = 'TEST original payment input'
+  const original: OpenCodeMessage[] = [
+    { info: { id: inputId, sessionID: host.nativeSessionId, role: 'user', time: { created: 1 } },
+      parts: [{ id: 'prt_TESTpayment', sessionID: host.nativeSessionId, messageID: inputId, type: 'text', text }] },
+    { info: { id: 'msg_TESTanswer', parentID: inputId, sessionID: host.nativeSessionId, role: 'assistant',
+      providerID: c.model.providerID, modelID: c.model.modelID, time: { created: 2, completed: 3 } }, parts: [] },
+  ]
+  const reset = (data: Record<string, unknown> = { statusCode: 402, isRetryable: false }) => {
+    host.messages.splice(0, host.messages.length, ...structuredClone(original)); host.status({})
+    host.messages[1]!.info.error = { name: 'APIError', data }
+  }
+  const read = () => readV1DriverCut(client, async () => [], c, inputId, text)
+  reset(); const before = host.reads(), qualified = await read()
+  assert.equal(qualified?.terminal, 'failed'); assert.equal(qualified?.terminalCode, undefined)
+  assert.equal(host.reads(), before + 2, 'qualification confirms the same original transcript twice')
+  for (const isRetryable of [true, undefined, null, 'false', 0]) {
+    reset({ statusCode: 402, isRetryable }); assert.equal((await read())?.terminal, undefined)
+  }
+  for (const statusCode of ['402', 429, 500, 502, 503]) {
+    reset({ statusCode, isRetryable: false }); assert.equal((await read())?.terminal, undefined)
+  }
+  for (const statusCode of [400, 422]) {
+    reset({ statusCode, isRetryable: true })
+    const cut = await read(); assert.equal(cut?.terminal, 'failed'); assert.equal(cut?.terminalCode, 'unsupported')
+  }
+  const negatives: Array<(rows: OpenCodeMessage[]) => void> = [
+    rows => { rows[0]!.parts[0]!.text = 'TEST different input' },
+    rows => { rows[1]!.info.parentID = 'msg_TESTprevious' },
+    rows => { rows[1]!.info.modelID = 'TEST-other-model' },
+    rows => { rows[1]!.info.providerID = 'TEST-other-provider' },
+    rows => { rows[1]!.info.time = { created: 2 } },
+    rows => { rows[1]!.info.time = { created: 2, completed: 1 } },
+    rows => { rows[1]!.info.finish = 'stop' },
+    rows => { rows[1]!.parts.push({ id: 'prt_TESTpending', sessionID: host.nativeSessionId, messageID: 'msg_TESTanswer', type: 'question' }) },
+  ]
+  for (const alter of negatives) { reset(); alter(host.messages); assert.equal((await read())?.terminal, undefined) }
+  for (const state of ['busy', 'retry', 'unknown']) {
+    reset(); host.status({ [host.nativeSessionId]: { type: state } }); assert.equal((await read())?.terminal, undefined)
+  }
+  reset()
+  assert.equal((await readV1DriverCut(client, async () => [{ sessionID: host.nativeSessionId }], c, inputId, text))?.terminal, undefined)
+  let reads = 0
+  const changing = { ...client, async getSessionMessages(id: string, limit?: number, before?: string) {
+    const rows = await client.getSessionMessages(id, limit, before)
+    if (++reads === 2) rows[1]!.info.time = { created: 2, completed: 4 }
+    return rows
+  } }
+  assert.equal(await readV1DriverCut(changing, async () => [], c, inputId, text), null)
+  reset(); host.messages.push({ ...structuredClone(original[0]!), info: { ...original[0]!.info, id: 'msg_TESTnew', time: { created: 4 } },
+    parts: [{ id: 'prt_TESTnew', sessionID: host.nativeSessionId, messageID: 'msg_TESTnew', type: 'text', text: 'TEST new input' }] })
+  assert.equal((await readV1DriverCut(client, async () => [], c, 'msg_TESTnew', 'TEST new input'))?.terminal, undefined)
+  assert.equal(host.submittedIds.length, 0, 'read-only classification does not dispatch or replay inputs')
 })
 
 test('V1 unknown prompt response is not replayed and queued neighbor remains known not sent', async t => {

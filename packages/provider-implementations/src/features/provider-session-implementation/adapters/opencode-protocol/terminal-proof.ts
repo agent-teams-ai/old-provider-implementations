@@ -118,12 +118,14 @@ export function qualifyOpenCodeV1BoundRequestRejection(
   evidence: OpenCodeV1TerminalEvidence,
   binding: { nativeSessionId: string; workspacePath: string; hostKey: string; runId: string; profileRootKey: string },
   runtimePromptMessageId: string,
-  failure: { assistantMessageId: string; status: 400 | 422 } | undefined,
+  failure: { assistantMessageId: string; status: 400 | 422 }
+    | { assistantMessageId: string; status: 402; isRetryable: false } | undefined,
 ): OpenCodeV1TerminalProof | null {
   const authority = evidence.authority
   if (!failure || !authority || authority.hostKey !== binding.hostKey || authority.runId !== binding.runId
     || authority.profileRootKey !== binding.profileRootKey || authority.projectPath !== binding.workspacePath) return null
   return qualifyTerminal(evidence, binding.nativeSessionId, runtimePromptMessageId, latest =>
     latest.id === failure.assistantMessageId && latest.hasError && latest.errorName === 'APIError'
-      && latest.finishReason === null && (failure.status === 400 || failure.status === 422) ? 'error' : null).proof
+      && latest.finishReason === null && (failure.status === 400 || failure.status === 422
+        || failure.status === 402 && failure.isRetryable === false) ? 'error' : null).proof
 }

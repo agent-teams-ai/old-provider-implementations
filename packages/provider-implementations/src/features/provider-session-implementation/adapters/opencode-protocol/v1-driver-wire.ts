@@ -1,6 +1,6 @@
 import { OpenCodeClientFactory } from './OpenCodeClientFactory.ts'
 import type { OpenCodeClient } from './client-types.ts'
-import { createOpenCodeRequest, isOpenCodeConnectionReset } from './http-request.ts'
+import { createOpenCodeRequest } from './http-request.ts'
 import { boundV2Request } from './v2-bounded-await.ts'
 import { ExecutionTransportFailure, unsubmitted } from './v2-failures.ts'
 import type { OpenCodeV1DriverConfig } from './v1-driver-config.ts'
@@ -30,10 +30,10 @@ export function createV1DriverWire(config: OpenCodeV1DriverConfig, lifetime: Abo
   const use = async <T>(run: (client: OpenCodeClient, questions: () => Promise<unknown>) => Promise<T>, scoped?: AbortSignal): Promise<T> => {
     const abort = new AbortController(), signal = AbortSignal.any([abort.signal, lifetime, ...(scoped ? [scoped] : [])])
     const deadline = Date.now() + config.limits.timeoutMs
-    let bytes = 0, readResetRetried = false
+    let bytes = 0
     const remaining = () => deadline - Date.now()
     const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      let invoked = false, reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+      let invoked = false, rejected: unknown, reader: ReadableStreamDefaultReader<Uint8Array> | undefined
       try {
         signal.throwIfAborted()
         const request = new Request(input, init), requestSignal = AbortSignal.any([signal, request.signal])
@@ -41,19 +41,9 @@ export function createV1DriverWire(config: OpenCodeV1DriverConfig, lifetime: Abo
         requestSignal.throwIfAborted()
         if (remaining() <= 0) {throw new Error('deadline')}
         invoked = true
-        const fetchResponse = async (): Promise<Response> => {
-          try { return await (config.fetchImpl ?? fetch)(request, { signal: requestSignal, redirect: 'error' }) }
-          catch (error) {
-            // Only a pre-response read reset is safe to repeat; the original use budget never restarts.
-            if (readResetRetried || request.method !== 'GET' || !isOpenCodeConnectionReset(error) || requestSignal.aborted || remaining() <= 0) { throw error }
-            readResetRetried = true
-            requestSignal.throwIfAborted()
-            return (config.fetchImpl ?? fetch)(request, { signal: requestSignal, redirect: 'error' })
-          }
-        }
-        const response = await boundV2Request(track(fetchResponse().then(async received => {
+        const response = await boundV2Request(track((config.fetchImpl ?? fetch)(request, { signal: requestSignal, redirect: 'error' }).then(async received => {
           if (requestSignal.aborted) { await received.body?.cancel(); throw new Error('deadline') }; return received
-        })), remaining(), requestSignal)
+        }, (error: unknown) => { rejected = error; throw error })), remaining(), requestSignal)
         verifyNativeResponse(response, config.endpoint)
         reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let bodyBytes = 0
         if (reader) {for (;;) {
@@ -68,7 +58,8 @@ export function createV1DriverWire(config: OpenCodeV1DriverConfig, lifetime: Abo
         return new Response(response.status === 204 ? null : Buffer.concat(chunks), { status: response.status, headers: response.headers })
       } catch {
         if (!invoked) {throw v1NotSubmitted('native_not_submitted')}
-        throw new ExecutionTransportFailure('native_transport_failure', 'unknown')
+        // A send rejected before any response keeps its cause; the bounded client alone decides a read repeat.
+        throw new ExecutionTransportFailure('native_transport_failure', 'unknown', rejected === undefined ? undefined : { cause: rejected })
       } finally { if (reader) { await boundV2Request(track(reader.cancel()), 1000).catch(() => {}); reader.releaseLock() } }
     }
     const context = { signal, remainingMs: remaining, boundedReconciliation: true }

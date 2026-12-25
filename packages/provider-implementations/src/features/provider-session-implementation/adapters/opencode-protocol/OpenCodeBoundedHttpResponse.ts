@@ -1,13 +1,23 @@
-const MAX_BYTES = 1024 * 1024
-const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024
+const MiB = 1024 * 1024
 export class OpenCodeV1ReadUnavailableError extends Error {}
 const MAX_DEPTH = 32
+export type OpenCodeResponseKind = 'metadata' | 'catalog' | 'transcript'
+/**
+ * Hard memory ceilings per response kind; every JSON response is read against exactly one.
+ * - metadata: small control and session objects.
+ * - catalog: `/provider` returns the whole provider directory, not only connected providers.
+ *   OpenCode 1.19.4 with the models.dev cache of 2026-12 answered 8.2 MB, 978 529 JSON
+ *   tokens and depth 9 for 327 providers and 9 853 models. The ceiling keeps about 4x headroom.
+ * - transcript: JSON tokens each consume at least one byte, so the byte budget bounds tokens.
+ */
+const RESPONSE_BUDGETS: Readonly<Record<OpenCodeResponseKind, { readonly bytes: number, readonly tokens: number }>> = {
+  metadata: { bytes: MiB, tokens: 16_384 },
+  catalog: { bytes: 32 * MiB, tokens: 4 * MiB },
+  transcript: { bytes: 32 * MiB, tokens: 32 * MiB },
+}
 /** Bound consumed bytes and JSON complexity BEFORE parsing, including chunked lists. */
-export async function readOpenCodeBoundedHttpResponse(response: Response, signal: AbortSignal, maxItems: number, remainingMs?: () => number, kind: 'metadata' | 'transcript' = 'metadata'): Promise<unknown> {
-  const maxBytes = kind === 'transcript' && response.ok ? MAX_TRANSCRIPT_BYTES : MAX_BYTES
-  // JSON tokens each consume at least one byte; avoid a smaller arbitrary limit
-  // rejecting tool metadata within the accepted transcript byte budget.
-  const maxTokens = kind === 'transcript' ? maxBytes : 16_384
+export async function readOpenCodeBoundedHttpResponse(response: Response, signal: AbortSignal, maxItems: number, remainingMs?: () => number, kind: OpenCodeResponseKind = 'metadata'): Promise<unknown> {
+  const { bytes: maxBytes, tokens: maxTokens } = RESPONSE_BUDGETS[response.ok ? kind : 'metadata']
   const cancelBody = () => { void response.body?.cancel().catch(() => {}) }
   let deadlineExpired = false
   const check = () => { signal.throwIfAborted(); if (deadlineExpired || remainingMs && remainingMs() <= 0) {throw new OpenCodeV1ReadUnavailableError('V1 terminal operation deadline expired')} }

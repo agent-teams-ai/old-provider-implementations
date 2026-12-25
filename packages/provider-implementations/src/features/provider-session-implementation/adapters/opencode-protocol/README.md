@@ -185,6 +185,18 @@ window again, and requires idle status plus the strict terminal qualifier.
 Tool/step completion and unknown finish/error shapes never establish success.
 Only measured `MessageAbortedError` terminal evidence establishes cancellation.
 
+Each V1 turn observation is a GET-only cut. When one cut ends in the bounded
+client's own `OpenCodeRequestTimeoutError`, the observer treats it as unconfirmed
+and reads again on its next tick. This allows at most two consecutive re-reads of
+an idempotent GET-only cut within the unchanged turn deadline; the third
+consecutive timeout leaves the input unknown, and any completed read resets the
+count. An exhausted wire `use()` budget may end the cut with the same client
+timeout, or with the wire's own deadline failure, which is not tolerated.
+Connection resets beyond the client's single pre-response read repeat, transport
+failures, lifetime cancellation and the reads inside interrupt, permission reply
+and queue preflight are not tolerated. Each tolerated read publishes counts and a
+binding digest on `agent-teams:opencode-v1:observation-read-tolerated`.
+
 The two concrete backends share one private lifecycle actor containing the queue,
 revocation, terminal, output and cleanup fences; native qualification stays within
 each dialect. Positive cleanup also joins the backend's finite IO before requesting

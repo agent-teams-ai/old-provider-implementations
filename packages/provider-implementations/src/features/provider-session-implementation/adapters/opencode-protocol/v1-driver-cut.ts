@@ -92,15 +92,18 @@ export async function readV1DriverCut(client: OpenCodeClient, questions: () => P
     hostKey: config.trustedBinding, runId: config.runBinding, profileRootKey: config.profileBinding }
   const proof = qualifyOpenCodeV1BoundTerminalProof(evidence, binding, nativeInputID).proof
   // Status comes from the same twice-read original assistant, never a transport exception.
-  const latest = raw.at(-1), error = record(latest?.info.error), statusCode = record(error?.data)?.statusCode
+  const latest = raw.at(-1), error = record(latest?.info.error), errorData = record(error?.data), statusCode = errorData?.statusCode
   const failure = latest?.info.role === 'assistant' && typeof latest.info.id === 'string' && error?.name === 'APIError'
-    && (statusCode === 400 || statusCode === 422)
-    ? { assistantMessageId: latest.info.id, status: statusCode } as const : undefined
+    ? statusCode === 400 || statusCode === 422
+      ? { assistantMessageId: latest.info.id, status: statusCode } as const
+      : statusCode === 402 && errorData?.isRetryable === false
+        ? { assistantMessageId: latest.info.id, status: statusCode, isRetryable: false } as const : undefined
+    : undefined
   const rejected = qualifyOpenCodeV1BoundRequestRejection(evidence, binding, nativeInputID, failure)
   const state = selectedNativeStatus(status, config.nativeSessionId)
   const terminal = state === 'idle' ? proof ? proof.outcome === 'success' ? 'succeeded' as const : 'cancelled' as const
     : rejected ? 'failed' as const : undefined : undefined
-  const terminalCode = terminal === 'failed' && rejected ? 'unsupported' as const : undefined
+  const terminalCode = terminal === 'failed' && rejected && (failure?.status === 400 || failure?.status === 422) ? 'unsupported' as const : undefined
   const mayAsk = !terminal && ['busy', 'retry'].includes(String(state)) && relevant.length > 0 && relevant.every(message => !message.hasError)
   return { raw: raw.slice(anchor + 1), messages: relevant, terminal, ...(terminalCode ? { terminalCode } : {}), permissions: mayAsk ? qualifiedPermissions(permissions, relevant, config.nativeSessionId) : [] }
 }

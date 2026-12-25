@@ -12,8 +12,10 @@ export function createCatalogOperations(request: OpenCodeRequest): Pick<OpenCode
         options?.initializeInstance === true
           ? OPEN_CODE_INSTANCE_INITIALIZATION_TIMEOUT_MS
           : DEFAULT_REQUEST_TIMEOUT_MS,
+        undefined,
+        'catalog',
       ),
-      getProviders: () => request<OpenCodeProviderResponse>('/provider'),
+      getProviders: () => request<OpenCodeProviderResponse>('/provider', undefined, DEFAULT_REQUEST_TIMEOUT_MS, undefined, 'catalog'),
       getProviderAuth: () =>
         request<Record<string, OpenCodeProviderAuthMethod[]>>('/provider/auth'),
       getServerDoc: () => request<OpenCodeServerDocResponse>('/doc'),

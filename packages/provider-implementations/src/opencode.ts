@@ -1,5 +1,6 @@
 export { OpenCodeClientFactory } from './features/provider-session-implementation/internal.ts'
 export type { OpenCodeClient, OpenCodeClientRequestContext } from './features/provider-session-implementation/internal.ts'
+export { isOpenCodeRequestTimeout, OpenCodeRequestTimeoutError } from './features/provider-session-implementation/internal.ts'
 export { bindOpenCodeSession } from './features/provider-session-implementation/internal.ts'
 export {
   normalizeOpenCodeSseEvent, readOpenCodeSseEndpoint,
