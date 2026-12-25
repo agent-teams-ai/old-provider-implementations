@@ -70,13 +70,13 @@ test('configuration is captured before await and native custody cleanup is indep
 
 test('a Host-proven earlier selection resumes the same thread on a new model and effort, and relaxes nothing else', async t => {
   const original = await context(t)
-  Object.assign(original.config, { turnParams: { effort: 'low' } })
+  Object.assign(original.config, { turnParams: { effort: 'low', summary: 'auto' } })
   const first = await original.factory.open(original.request)
   const saved = first.driver.checkpoint(); assert(saved.ok); await first.driver.close()
   const earlier = { configRevision: 'config-1', model: 'TEST-model', effort: 'low' }
   const reopen = async (change: object) => {
     const c = await context(t); c.checkpoint(saved.value)
-    Object.assign(c.config, { configRevision: 'config-2', turnParams: { effort: 'high' }, threadParams: { ...c.config.threadParams, model: 'TEST-next' } }, change)
+    Object.assign(c.config, { configRevision: 'config-2', turnParams: { effort: 'high', summary: 'auto' }, threadParams: { ...c.config.threadParams, model: 'TEST-next' } }, change)
     return { ...c, opening: () => c.factory.open({ ...c.request, configRevision: 'config-2', checkpointRef: 'TEST-selected' }) }
   }
   const next = await reopen({ restoreSelection: earlier }), restored = await next.opening()

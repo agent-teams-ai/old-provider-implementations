@@ -3,7 +3,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { nativeManagementConfiguration } from './native-management-config.ts';
 import type { ClaudeNativeManagementConfig } from './native-management-config.ts';
-import { reportFailureReason } from '../provider-session-io/failure-reason.ts';
+import { nativeRetryLimit, reportFailureReason } from '../provider-session-io/failure-reason.ts';
 import type { ProviderFailureObserver, ProviderFailureReason } from '../../contracts/failure-reason.ts';
 import type { ModelInfo, Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
@@ -73,7 +73,9 @@ function apiFailure(value: Record<string, unknown>, session: string): ProviderFa
   if (!retry && (value.type !== 'assistant' || value.parent_tool_use_id !== null || value.error === undefined)) { return undefined; }
   if (retry && value.error_status === null) { return 'network'; }
   switch (value.error) {
-    case 'authentication_failed': case 'oauth_org_not_allowed': case 'account_on_hold': case 'verification_required':
+    // Claude Code uses this code for every 403 too, including region and policy refusals.
+    case 'authentication_failed': return (retry ? value.error_status : value.api_error_status) === 403 ? 'provider-error' : 'auth';
+    case 'oauth_org_not_allowed': case 'account_on_hold': case 'verification_required':
     case 'cloud_credential_error': return 'auth';
     case 'rate_limit': case 'billing_error': return 'rate-limited';
     case 'model_not_found': return 'model-unavailable';
@@ -120,6 +122,7 @@ function successfulResult(value: Record<string, unknown>, expected: string, sess
 async function consume(native: AsyncIterable<unknown>, expected: string, session: string, oneMillion: boolean,
   refuse: (reason: Parameters<NonNullable<ClaudeModelProbeConfig['observeRefusal']>>[0]) => false,
   observe: (reason: ProviderFailureReason, retry: boolean) => void): Promise<boolean> {
+  const hopeless = nativeRetryLimit();
   let text = false;
   let initialized = false;
   let bytes = 0;
@@ -133,7 +136,11 @@ async function consume(native: AsyncIterable<unknown>, expected: string, session
     bytes += Buffer.byteLength(serialized(raw)); events++;
     if (bytes > 512 * 1024 || events > 256) { throw new Error('claude.probe.output-limit'); }
     const value = record(raw), failure = apiFailure(value, session);
-    if (failure !== undefined) { observe(failure, value.type === 'system'); }
+    if (failure !== undefined) {
+      const retry = value.type === 'system';
+      observe(failure, retry);
+      if (retry && hopeless(failure, typeof value.retry_delay_ms === 'number' ? value.retry_delay_ms : 0)) { return false; }
+    }
     if (value.type === 'system' && value.subtype === 'init') {
       if (value.session_id !== session || value.permissionMode !== 'dontAsk' || !Array.isArray(value.tools) || value.tools.length) { return refuse('initialization-invalid'); }
       initialized = true;
@@ -193,6 +200,7 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
   let cancel: (() => void) | undefined;
   let result = false;
   let failed: Error | undefined;
+  let aborted = false;
   // A generic final error keeps the more specific cause of the native retry before it.
   let nativeFailure: ProviderFailureReason | undefined;
   try {
@@ -224,6 +232,8 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
   } catch (error) {
     failed = probeFailure(error);
   } finally {
+    // Host cleanup may abort this same signal; only an earlier abort is the caller's cancellation.
+    aborted = signalAborted(signal);
     // Seal new input independently: SDK abort/EOF must remain behind original owner cleanup.
     inputSealed = true;
     if (timer !== undefined) { clearTimeout(timer); }
@@ -235,7 +245,7 @@ export async function probeClaudeModel(selected: ClaudeModelProbeConfig, signal?
     abortController.abort(); release(); releaseInput();
     try { native?.close(); } catch { failed = new Error('claude.probe.cleanup-unconfirmed'); }
   }
-  if (!result && nativeFailure !== undefined && !signalAborted(signal)) { reportFailureReason(captured.observeFailure, nativeFailure); }
+  if (!result && nativeFailure !== undefined && !aborted) { reportFailureReason(captured.observeFailure, nativeFailure); }
   if (failed) { throw failed; }
   return result;
 }

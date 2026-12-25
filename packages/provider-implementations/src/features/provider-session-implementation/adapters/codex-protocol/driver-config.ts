@@ -133,11 +133,13 @@ export function driverCompatibility(config: CodexDriverConfig): string {
 function restoreCompatibility(config: CodexDriverConfig): string | undefined {
   const selection = config.restoreSelection
   if (!selection) { return undefined }
-  const { effort: _effort, ...turnParams } = config.turnParams ?? {}
+  // The digest keeps key order, so an earlier effort goes back to the position of the current one.
+  const { effort: _effort, ...withoutEffort } = config.turnParams ?? {}
+  const turnParams = selection.effort === undefined ? withoutEffort : { ...config.turnParams, effort: selection.effort }
   return driverCompatibility({ ...config, configRevision: selection.configRevision,
     ...restoredAttachments(config.attachments, selection),
     threadParams: { ...config.threadParams, model: selection.model },
-    turnParams: { ...turnParams, ...(selection.effort === undefined ? {} : { effort: selection.effort }) } })
+    turnParams })
 }
 
 export type CodexDriverCheckpoint = {

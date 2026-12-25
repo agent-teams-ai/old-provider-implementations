@@ -4,7 +4,7 @@ import { record, string } from './wire-frames.ts'
 import { decodeRateLimits } from './rate-limits.ts'
 import type { CodexAppServerTransport } from './rpc-types.ts'
 import { CodexAppServerClient } from './app-server.ts'
-import { reportFailureReason } from '../provider-session-io/failure-reason.ts'
+import { nativeRetryLimit, reportFailureReason } from '../provider-session-io/failure-reason.ts'
 import type { ProviderFailureReason } from '../../contracts/failure-reason.ts'
 import { bounded } from '../provider-session-io/io.ts'
 import { captureCodexModelProbe } from './model-probe-config.ts'
@@ -150,7 +150,12 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
   const stop = new AbortController()
   const current = () => !stop.signal.aborted && signal?.aborted !== true && authorized()
   let client: CodexAppServerClient | undefined, dispose: (() => Promise<boolean>) | undefined
-  let nativeFailure: ProviderFailureReason | undefined
+  let nativeFailure: ProviderFailureReason | undefined, aborted = false
+  // A generic error never replaces a more specific cause.
+  const observe = (failure: ProviderFailureReason) => {if (nativeFailure === undefined || failure !== 'provider-error') {nativeFailure = failure}}
+  const hopeless = nativeRetryLimit()
+  let refuse!: (value: false) => void
+  const refused = new Promise<false>(resolve => {refuse = resolve})
   let reason: string | undefined, result = false, timer: ReturnType<typeof setTimeout> | undefined
   const abort = () => { stop.abort(); client?.close() }
   signal?.addEventListener('abort', abort, { once: true })
@@ -165,15 +170,20 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
       return transport.write(frame, requestSignal)
     } }, onEvent: event => {
       observed.onEvent(event)
-      // Native retries can outlast the probe deadline; a generic terminal error keeps their more specific cause.
-      if (event.event.type === 'warning' && event.event.failureReason !== undefined) {nativeFailure = event.event.failureReason}
+      // Native retries can outlast the probe deadline.
+      if (event.event.type === 'warning' && event.event.failureReason !== undefined) {
+        observe(event.event.failureReason)
+        if (hopeless(event.event.failureReason)) {refuse(false)}
+      }
     }, onServerRequest: () => {observed.reject()}, requestApproval: async request => ({ kind: 'decision', decision: request.method === 'execCommandApproval' || request.method === 'applyPatchApproval' ? 'denied' : 'decline' }),
       limits: { requestTimeoutMs: captured.timeoutMs, maxPendingRequests: 8, maxServerRequests: 8, maxQueuedWrites: 16 }, maxThreads: 1, maxQueuedTurns: 1,
       maxBufferedNotifications: 64, maxTextBytes: 512 * 1024 })
-    result = await infer(client, captured, observed, current, stop.signal, failure => {if (nativeFailure === undefined || failure !== 'provider-error') {nativeFailure = failure}})
+    result = await Promise.race([infer(client, captured, observed, current, stop.signal, observe), refused])
   } catch (error) {
     reason ??= failure(error, stop.signal.aborted || signalAborted(signal))
   } finally {
+    // Host cleanup may abort this same signal; only an earlier abort is the caller's cancellation.
+    aborted = signalAborted(signal)
     clearTimeout(timer)
     signal?.removeEventListener('abort', abort); stop.abort(); client?.close()
     if (dispose) {
@@ -181,7 +191,7 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
       catch {reason = 'codex.probe.cleanup-unconfirmed'}
     }
   }
-  if (!result && nativeFailure !== undefined && !signalAborted(signal)) {reportFailureReason(captured.observeFailure, nativeFailure)}
+  if (!result && nativeFailure !== undefined && !aborted) {reportFailureReason(captured.observeFailure, nativeFailure)}
   if (reason !== undefined && reason.length > 0) {throw new Error(reason)}
   return result
 }

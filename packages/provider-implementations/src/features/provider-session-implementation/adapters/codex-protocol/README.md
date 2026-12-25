@@ -135,6 +135,8 @@ native resume failure cannot create a fresh thread.
 `turnParams.effort`: the checkpoint must match the current configuration under exactly
 the earlier model, effort, configuration revision and attachment policy it carries.
 The new model goes to `thread/resume`, the new effort to the next `turn/start`.
+Launch arguments and environment, including the API address, are outside this adapter.
+See the [Host contract](../../../../../CHANGELOG.md#resume-after-a-model-or-effort-change).
 The Host must reconcile native persistence and recovery eligibility before opening.
 Managed MCP consumers may explicitly mark one caller-owned HTTP server with
 `runtimeMcpServer`. Its required tools and existing `trustedBinding` bind its

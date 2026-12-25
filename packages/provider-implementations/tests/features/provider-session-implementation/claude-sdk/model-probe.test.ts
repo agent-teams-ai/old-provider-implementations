@@ -243,6 +243,7 @@ test('a refused probe reports one closed reason and never the native text', asyn
   const refusal = (session: string, error: string) => ({ type: 'assistant', session_id: session, parent_tool_use_id: null, error, message: { model: '<synthetic>', content: [{ type: 'text', text: 'TEST-private-body' }] } });
   const cases: [string[], (session: string) => Record<string, unknown>[]][] = [
     [['auth'], session => [refusal(session, 'authentication_failed')]],
+    [['provider-error'], session => [{ ...refusal(session, 'authentication_failed'), api_error_status: 403 }]],
     [['rate-limited'], session => [refusal(session, 'rate_limit')]],
     [['rate-limited'], session => [refusal(session, 'billing_error')]],
     [['model-unavailable'], session => [refusal(session, 'model_not_found')]],
@@ -260,4 +261,42 @@ test('a refused probe reports one closed reason and never the native text', asyn
   recovered.messages = session => { const rows = frames(session); return [rows[0]!, retry(session, 429, 'rate_limit'), ...rows.slice(1)]; };
   assert.equal(await probeClaudeModel({ ...config(), observeFailure: reason => { reasons.push(reason); } }, undefined, recovered.boundary), true);
   assert.deepEqual(reasons, []);
+});
+
+test('a probe stops on hopeless native retries and keeps its reason when Host cleanup aborts the same signal', async () => {
+  const retry = (error_status: number | null, error: string, retry_delay_ms: number) => ({ type: 'system', subtype: 'api_retry', error_status, error, retry_delay_ms });
+  for (const [rows, expected] of [
+    [[retry(401, 'authentication_failed', 500), retry(401, 'authentication_failed', 1000)], 'auth'],
+    [[retry(429, 'rate_limit', 60_000)], 'rate-limited'],
+    [[retry(null, 'unknown', 500), retry(null, 'unknown', 16_000)], 'network'],
+  ] as const) {
+    const f = new Fixture(), host = new AbortController(), reasons: string[] = [];
+    // The success after the retries proves the probe did not wait for it.
+    f.messages = session => [frames(session)[0]!, ...rows.map(row => ({ ...row, session_id: session })), ...frames(session).slice(1)];
+    assert.equal(await probeClaudeModel({ ...config(), confirmStopped: async () => { host.abort(); return true; },
+      observeFailure: reason => { reasons.push(reason); } }, host.signal, f.boundary), false);
+    assert.deepEqual(reasons, [expected]);
+  }
+  // One refused attempt may be an expired token; 403 alone is not a bad key.
+  for (const [status, delay] of [[401, 500], [403, 500], [429, 500], [500, 60_000]] as const) {
+    const f = new Fixture();
+    f.messages = session => [frames(session)[0]!, { ...retry(status, status === 429 ? 'rate_limit' : status === 500 ? 'server_error' : 'authentication_failed', delay), session_id: session }, ...frames(session).slice(1)];
+    assert.equal(await probeClaudeModel(config(), undefined, f.boundary), true);
+  }
+});
+
+test('a probe deadline reports the native cause; a caller cancellation reports nothing', async () => {
+  for (const cancel of [false, true]) {
+    const f = new Fixture(), caller = new AbortController(), reasons: string[] = [];
+    const query = f.boundary.query.bind(f.boundary);
+    const boundary: ClaudeModelProbeBoundary = { query: input => { const native = query(input);
+      return { supportedModels: () => native.supportedModels(), close: () => { native.close(); }, async *[Symbol.asyncIterator]() {
+        yield frames(String(input.options.sessionId))[0]; yield { type: 'system', subtype: 'api_retry', session_id: input.options.sessionId, error_status: null, error: 'unknown', retry_delay_ms: 1 };
+        if (cancel) { caller.abort(); }
+        await new Promise(() => {});
+      } }; } };
+    await assert.rejects(probeClaudeModel({ ...config(), timeoutMs: 100, observeFailure: reason => { reasons.push(reason); } }, caller.signal, boundary),
+      cancel ? /claude.probe.cancelled/u : /claude.probe.timeout/u);
+    assert.deepEqual(reasons, cancel ? [] : ['network']);
+  }
 });

@@ -336,3 +336,26 @@ test('a probe that ends on its deadline reports the cause of the native retries'
     error: { message: 'TEST-private-body', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } })
   await refused; assert.deepEqual(reasons, ['network'])
 })
+
+test('a refused key ends the probe on its second native retry, and Host cleanup aborting the same signal keeps the reason', async t => {
+  const s = await setup(t), host = new AbortController(), reasons: string[] = [], launch = s.config.launch
+  s.config.timeoutMs = 20_000; s.config.observeFailure = reason => { reasons.push(reason) }
+  s.config.launch = request => { const owned = launch(request); return { transport: owned.transport, dispose() { host.abort(); return owned.dispose() } } }
+  const pending = probeCodexModel(s.config, host.signal); await s.started()
+  // A later generic error must not hide the specific cause.
+  for (const codexErrorInfo of ['unauthorized', 'unauthorized', 'other']) {
+    await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: 'TEST-private-body', codexErrorInfo } } })
+  }
+  assert.equal(await pending, false); assert.deepEqual(reasons, ['auth'])
+})
+
+test('a specific native cause survives a later generic error and failed turn', async t => {
+  const s = await setup(t), reasons: string[] = []
+  s.config.observeFailure = reason => { reasons.push(reason) }
+  const pending = probeCodexModel(s.config); await s.started()
+  for (const codexErrorInfo of ['usageLimitExceeded', 'other']) {
+    await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: false, error: { message: 'TEST-private-body', codexErrorInfo } } })
+  }
+  await s.finish('', 'failed')
+  assert.equal(await pending, false); assert.deepEqual(reasons, ['rate-limited'])
+})

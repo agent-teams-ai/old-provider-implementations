@@ -243,7 +243,7 @@ test('trimmed or absent native history cannot become input-not-delivered pending
 
 test('a failed native turn exposes one closed reason by exact native type and status', () => {
   for (const [error, expected] of [
-    [{ type: 'provider.auth', status: 401 }, 'auth'], [{ type: 'provider.rate-limit', status: 429 }, 'rate-limited'],
+    [{ type: 'provider.auth', status: 401 }, 'auth'], [{ type: 'provider.auth', status: 403 }, 'provider-error'], [{ type: 'provider.rate-limit', status: 429 }, 'rate-limited'],
     [{ type: 'provider.quota', status: 402 }, 'rate-limited'], [{ type: 'provider.transport' }, 'network'], [{ type: 'provider.timeout' }, 'network'],
     [{ type: 'provider.no-route' }, 'model-unavailable'], [{ type: 'provider.invalid-request', status: 404 }, 'model-unavailable'],
     [{ type: 'provider.invalid-request', status: 400 }, 'provider-error'], [{ type: 'TEST-private-type' }, 'provider-error'],
@@ -261,4 +261,7 @@ test('a failed native turn exposes one closed reason by exact native type and st
   // V1 assistant errors keep their own shape.
   assert.equal(openCodeFailureReason({ name: 'ProviderAuthError', data: { message: 'TEST-private' } }), 'auth')
   assert.equal(openCodeFailureReason({ name: 'APIError', data: { statusCode: 429 } }), 'rate-limited')
+  assert.equal(openCodeFailureReason({ name: 'APIError', data: { statusCode: 403 } }), 'provider-error')
+  assert.equal(openCodeFailureReason({ name: 'APIError', data: { isRetryable: true } }), 'network')
+  assert.equal(openCodeFailureReason({ name: 'APIError', data: { isRetryable: false, responseBody: 'TEST-private' } }), 'provider-error')
 })

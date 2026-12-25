@@ -1,7 +1,7 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { isDeepStrictEqual } from 'node:util';
 import type { OpenConfig, Reply, Session } from '@agent-teams/provider-session-contracts';
-import { compatibility, freshNativeSession, readCheckpoint, restoreCompatibility, SDK_REVISION, snapshotConfig, validConfig } from './config.ts';
+import { compatibility, freshNativeSession, readCheckpoint, restoreSelectionCompatible, SDK_REVISION, snapshotConfig, validConfig } from './config.ts';
 import type { Checkpoint, ClaudeConfig } from './config.ts';
 import type { ClaudeDriverHost } from './factory.ts';
 import { bounded } from '../provider-session-io/io.ts';
@@ -50,7 +50,7 @@ async function open(config: ClaudeConfig, checkpoint: unknown, sdk: ClaudeSdkBou
   if (checkpoint !== undefined && config.sessionPersistence === 'ephemeral') { return fail('checkpoint-incompatible'); }
   const cp = checkpoint === undefined ? undefined : readCheckpoint(checkpoint);
   if (checkpoint !== undefined && (!cp || cp.engine !== SDK_REVISION ||
-      (cp.compatibility !== compatibility(config) && cp.compatibility !== restoreCompatibility(config) && !originalExecutableCompatible(config, cp, source)))) { return fail('checkpoint-incompatible'); }
+      (cp.compatibility !== compatibility(config) && !restoreSelectionCompatible(config, cp) && !originalExecutableCompatible(config, cp, source)))) { return fail('checkpoint-incompatible'); }
   if (cp) {
     try { if (!await bounded(sdk.sessionExists(cp.nativeSession, config), config.limits.timeoutMs)) {return fail('checkpoint-missing');} }
     catch { return fail('checkpoint-missing'); }

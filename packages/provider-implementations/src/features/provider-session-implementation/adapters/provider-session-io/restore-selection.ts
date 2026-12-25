@@ -2,7 +2,8 @@ import type { AttachmentPort } from './attachments.ts';
 
 /**
  * Host-proven selection an earlier checkpoint was written with. Only these fields may differ on
- * restore; account, workspace, tools, MCP and every other option must still match exactly.
+ * restore; every other option the adapter compares must still match exactly. It replaces
+ * configRevision, so a launch fact the Host tracks only there must also be in trustedBinding.
  */
 export type RestoreSelection<Effort extends string = string> = Readonly<{
   configRevision: string;

@@ -57,6 +57,8 @@ export type ClaudeConfig = {
   disallowedTools?: readonly string[];
   mcpServers: Record<string, Exclude<McpServerConfig, { type: 'sdk' }>>;
   requiredTools: Record<string, string[]>;
+  /** Host-owned HTTP server under trustedBinding; only its URL and headers may rotate across a restoreSelection resume. */
+  runtimeMcpServer?: string;
   /** A read-only host handshake; no mutation and no model prompt. */
   probe: (signal: AbortSignal) => Promise<boolean>;
   limits: Limits;
@@ -77,7 +79,9 @@ export type ClaudeConfig = {
   };
 };
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-export type Checkpoint = { version: 1; engine: string; nativeSession: string; compatibility: string };
+export type Checkpoint = { version: 1; engine: string; nativeSession: string; compatibility: string;
+  /** MCP and API route digest; absent on checkpoints written before restoreSelection existed. */
+  connection?: string };
 export function compatibility(config: ClaudeConfig): string {
   const { cwd, accountBinding, configRevision, model, trustedBinding, nativeTools, autoAllowedTools, requiredTools } = config;
   return createHash('sha256').update(JSON.stringify({ cwd, accountBinding, configRevision, model, trustedBinding, nativeTools, autoAllowedTools, requiredTools,
@@ -92,10 +96,25 @@ export function compatibility(config: ClaudeConfig): string {
     ...(config.configNamespace ? { configNamespace: config.configNamespace, home: config.environment.HOME,
       configDirectory: config.environment.CLAUDE_CONFIG_DIR } : {}) })).digest('hex');
 }
-/** Digest of this exact configuration under the Host-proven earlier selection, if one was supplied. */
-export function restoreCompatibility(config: ClaudeConfig): string | undefined {
+// Environment that decides which API answers. Credentials belong to accountBinding, everything else to trustedBinding.
+const apiRoute = /^(ANTHROPIC_([A-Z]+_)*BASE_URL|ANTHROPIC_CUSTOM_HEADERS|ANTHROPIC_FOUNDRY_RESOURCE|CLAUDE_CODE_USE_[A-Z_]+)$/u;
+/**
+ * configRevision used to cover these indirectly. They stay outside `compatibility`, so existing
+ * checkpoints keep restoring under an unchanged selection.
+ */
+export function connectionCompatibility(config: ClaudeConfig): string {
+  const mcpServers = Object.entries(config.mcpServers).map(([name, server]) =>
+    [name, name === config.runtimeMcpServer ? { ...server, url: null, headers: null } : server]);
+  const environment = Object.entries(config.environment).filter(([key]) => apiRoute.test(key)).toSorted(([a], [b]) => a < b ? -1 : 1);
+  return createHash('sha256').update(JSON.stringify({ mcpServers, environment, runtimeMcpServer: config.runtimeMcpServer })).digest('hex');
+}
+/** Same conversation under the Host-proven earlier selection, with the same MCP, API route and context size. */
+export function restoreSelectionCompatible(config: ClaudeConfig, checkpoint: Checkpoint): boolean {
   const selection = config.restoreSelection;
-  if (!selection) { return undefined; }
+  return selection !== undefined && selection.model.endsWith('[1m]') === config.model.endsWith('[1m]') &&
+    checkpoint.connection === connectionCompatibility(config) && checkpoint.compatibility === restoredCompatibility(config, selection);
+}
+function restoredCompatibility(config: ClaudeConfig, selection: NonNullable<ClaudeConfig['restoreSelection']>): string {
   const { effort: _effort, ...nativeOptions } = config.nativeOptions ?? {};
   return compatibility({ ...config, configRevision: selection.configRevision, model: selection.model,
     ...restoredAttachments(config.attachments, selection),
@@ -113,7 +132,7 @@ export function validConfig(c: ClaudeConfig): boolean {
     (!c.toolBinding || (c.toolBinding.matchedToolNames.length > 0 && c.toolBinding.matchedToolNames.every((name) => typeof name === 'string' && !!name) && typeof c.toolBinding.prepare === 'function')) &&
     validCapture(c.capture, c.observeClose) && (c.observeCommands === undefined || typeof c.observeCommands === 'function') &&
     (c.promptSuggestions === undefined || validNativeSuggestionBinding(c.promptSuggestions)) &&
-    Object.keys(c.requiredTools).every((name) => Object.hasOwn(c.mcpServers, name)));
+    Object.keys(c.requiredTools).every((name) => Object.hasOwn(c.mcpServers, name)) && validRuntimeMcpServer(c));
 }
 export function options(c: ClaudeConfig, nativeSession: string, restore: boolean): Options {
   const extraArgs = c.extraArgs ?? [];
@@ -135,7 +154,8 @@ export function readCheckpoint(value: unknown): Checkpoint | undefined {
   if (value === null || typeof value !== 'object') {return undefined;}
   const cp = value as Record<string, unknown>;
   return cp.version === 1 && typeof cp.engine === 'string' && typeof cp.nativeSession === 'string' &&
-    typeof cp.compatibility === 'string' ? { version: 1, engine: cp.engine, nativeSession: cp.nativeSession, compatibility: cp.compatibility } : undefined;
+    typeof cp.compatibility === 'string' ? { version: 1, engine: cp.engine, nativeSession: cp.nativeSession, compatibility: cp.compatibility,
+      ...(typeof cp.connection === 'string' ? { connection: cp.connection } : {}) } : undefined;
 }
 
 /** Pin the caller's private projection once; later caller mutation cannot change a session. */
@@ -194,6 +214,12 @@ function validRestoreSelection(c: ClaudeConfig): boolean {
   // An earlier effort lives in nativeOptions, so it cannot be compared without them.
   return selection === undefined || (captureRestoreSelection(selection, c.attachments) !== undefined &&
     (selection.effort === undefined || (c.nativeOptions !== undefined && listed(selection.effort, efforts))));
+}
+function validRuntimeMcpServer(c: ClaudeConfig): boolean {
+  const name = c.runtimeMcpServer;
+  if (name === undefined) { return true; }
+  return Object.hasOwn(c.mcpServers, name) && 'url' in c.mcpServers[name]! &&
+    Object.hasOwn(c.requiredTools, name) && c.requiredTools[name]!.length > 0;
 }
 function validPermissionOptions(n: Record<string, unknown>): boolean {
   return (n.permissionMode === undefined || listed(n.permissionMode, ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'])) &&
