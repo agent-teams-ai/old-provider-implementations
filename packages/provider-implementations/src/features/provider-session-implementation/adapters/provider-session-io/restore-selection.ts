@@ -3,7 +3,8 @@ import type { AttachmentPort } from './attachments.ts';
 /**
  * Host-proven selection an earlier checkpoint was written with. Only these fields may differ on
  * restore; every other option the adapter compares must still match exactly. It replaces
- * configRevision, so a launch fact the Host tracks only there must also be in trustedBinding.
+ * configRevision: Codex launch facts go into launchBinding, and if anything else that only the
+ * revision covers has changed, the Host must not pass it. See the Host contract in CHANGELOG.md.
  */
 export type RestoreSelection<Effort extends string = string> = Readonly<{
   configRevision: string;
