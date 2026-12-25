@@ -66,6 +66,8 @@ export type CodexNativeNormalizedEvent =
       text: string
       /** Only on native `error` notifications. */
       failureReason?: ProviderFailureReason
+      /** Codex tries this request again: a limited number of times, or until the network returns. */
+      retry?: 'limited' | 'unlimited'
     }
   | {
       type: 'unsupported_raw_event'

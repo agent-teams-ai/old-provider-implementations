@@ -35,5 +35,6 @@ identifiers are never passed on. The callback cannot change the result or cleanu
 
 A probe does not wait for its deadline when native retries cannot help. It returns
 `false` on the second refused key, and once network or rate-limit retries would go
-on for more than 10 seconds after the first one. Server errors keep the full deadline.
+on for more than 10 seconds after the first one. Server errors keep the full deadline,
+and so do limited Codex retries, which may still fall back from WebSocket to HTTPS.
 OpenCode V1 callers can pass the native assistant error to `openCodeFailureReason`.

@@ -453,6 +453,8 @@ test('a Host-proven earlier selection resumes the same conversation on a new mod
     ['extra MCP server', { restoreSelection: earlier, mcpServers: { ...servers('http://TEST/1', 'a'), extra: { command: 'TEST' } } }],
     ['runtime MCP server not declared', { restoreSelection: earlier, runtimeMcpServer: undefined }],
     ['API address', { restoreSelection: earlier, environment: { ...configuration().environment, ANTHROPIC_BASE_URL: 'http://TEST-other' } }],
+    ...['CLOUD_ML_REGION', 'ANTHROPIC_VERTEX_PROJECT_ID', 'AWS_REGION', 'https_proxy'].map((key): [string, Change] =>
+      [key, { restoreSelection: earlier, environment: { ...configuration().environment, ANTHROPIC_BASE_URL: 'http://TEST-api', [key]: 'TEST' } }]),
     ['API provider', { restoreSelection: earlier, environment: { ...configuration().environment, ANTHROPIC_BASE_URL: 'http://TEST-api', CLAUDE_CODE_USE_BEDROCK: '1' } }],
     ['permission mode', { restoreSelection: earlier, nativeOptions: { effort: 'high', settingSources: ['user'], permissionMode: 'plan' } }],
   ];

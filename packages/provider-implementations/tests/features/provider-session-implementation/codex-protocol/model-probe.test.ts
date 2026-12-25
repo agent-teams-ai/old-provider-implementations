@@ -359,3 +359,22 @@ test('a specific native cause survives a later generic error and failed turn', a
   await s.finish('', 'failed')
   assert.equal(await pending, false); assert.deepEqual(reasons, ['rate-limited'])
 })
+
+test('a request that recovers after native retries and the HTTPS fallback verifies access', async t => {
+  // Limited retries never end the probe, whatever a proxy answered to the WebSocket upgrade.
+  for (const info of [{ responseStreamDisconnected: { httpStatusCode: null } }, { responseStreamDisconnected: { httpStatusCode: 401 } }, { responseStreamDisconnected: { httpStatusCode: 404 } }]) {
+    const s = await setup(t), reasons: string[] = []
+    s.config.observeFailure = reason => { reasons.push(reason) }
+    const pending = probeCodexModel(s.config); await s.started()
+    for (const attempt of [2, 3, 4, 5]) {
+      await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: `Reconnecting... ${attempt}/5`, codexErrorInfo: info } } })
+    }
+    await s.native.command({ kind: 'notify', method: 'warning', params: { threadId: 'TEST-thread', message: 'TEST fallback to HTTPS' } })
+    await s.finish()
+    assert.equal(await pending, true); assert.deepEqual(reasons, [])
+  }
+  const s = await setup(t), pending = probeCodexModel(s.config); await s.started()
+  await s.native.command({ kind: 'notify', method: 'error', params: { threadId: 'TEST-thread', turnId: 'turn-1', willRetry: true, error: { message: 'Reconnecting... waiting for network', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } })
+  await s.finish()
+  assert.equal(await pending, true)
+})

@@ -11,7 +11,7 @@ export function failureReasonFromStatus(status: unknown): ProviderFailureReason 
 }
 
 /**
- * How long a probe waits out native retries. Claude Code backs off from 0.5 s doubling and Codex from about 8 s,
+ * How long a probe waits out native retries. Claude Code backs off from 0.5 s doubling and Codex waits for the network from about 8 s,
  * so this covers a short drop or burst limit; the user is waiting for an answer and can repeat the probe.
  */
 const NATIVE_RETRY_LIMIT_MS = 10_000;

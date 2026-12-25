@@ -96,8 +96,8 @@ export function compatibility(config: ClaudeConfig): string {
     ...(config.configNamespace ? { configNamespace: config.configNamespace, home: config.environment.HOME,
       configDirectory: config.environment.CLAUDE_CONFIG_DIR } : {}) })).digest('hex');
 }
-// Environment that decides which API answers. Credentials belong to accountBinding, everything else to trustedBinding.
-const apiRoute = /^(ANTHROPIC_([A-Z]+_)*BASE_URL|ANTHROPIC_CUSTOM_HEADERS|ANTHROPIC_FOUNDRY_RESOURCE|CLAUDE_CODE_USE_[A-Z_]+)$/u;
+// Environment that decides which API answers. Credentials belong to accountBinding; the Host answers for any other value.
+const apiRoute = /^(ANTHROPIC_([A-Z]+_)*BASE_URL|ANTHROPIC_CUSTOM_HEADERS|ANTHROPIC_FOUNDRY_RESOURCE|ANTHROPIC_VERTEX_PROJECT_ID|CLAUDE_CODE_USE_[A-Z_]+|CLOUD_ML_REGION|VERTEX_REGION_[A-Z0-9_]+|AWS_(DEFAULT_)?REGION|(HTTPS?|ALL|NO)_PROXY)$/iu;
 /**
  * configRevision used to cover these indirectly. They stay outside `compatibility`, so existing
  * checkpoints keep restoring under an unchanged selection.

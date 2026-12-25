@@ -89,7 +89,7 @@ function observations() {
   return {
     onEvent(event: CodexAppServerEvent): void {
       bytes += Buffer.byteLength(JSON.stringify(event))
-      const lifecycle = probeLifecycle(event), metadata = probeMetadata(event), informational = probeInformational(event)
+      const lifecycle = probeLifecycle(event), metadata = probeMetadata(event), informational = probeInformational(event) || (event.event.type === 'warning' && event.event.retry !== undefined)
       if (!allowed.has(event.event.type) && !lifecycle && metadata === undefined && !informational) {invalid = true}
       if (facts.length >= 256 || bytes > 512 * 1024) {invalid = true; return}
       facts.push({ ...(event.threadId !== undefined && event.threadId.length > 0 ? { threadId: event.threadId } : {}), ...(event.turnId !== undefined && event.turnId.length > 0 ? { turnId: event.turnId } : {}),
@@ -173,7 +173,8 @@ export async function probeCodexModel(selected: CodexModelProbeConfig, signal?: 
       // Native retries can outlast the probe deadline.
       if (event.event.type === 'warning' && event.event.failureReason !== undefined) {
         observe(event.event.failureReason)
-        if (hopeless(event.event.failureReason)) {refuse(false)}
+        // A limited retry ends by itself, possibly by falling back from a blocked WebSocket to HTTPS.
+        if (event.event.retry === 'unlimited' && hopeless(event.event.failureReason)) {refuse(false)}
       }
     }, onServerRequest: () => {observed.reject()}, requestApproval: async request => ({ kind: 'decision', decision: request.method === 'execCommandApproval' || request.method === 'applyPatchApproval' ? 'denied' : 'decline' }),
       limits: { requestTimeoutMs: captured.timeoutMs, maxPendingRequests: 8, maxServerRequests: 8, maxQueuedWrites: 16 }, maxThreads: 1, maxQueuedTurns: 1,

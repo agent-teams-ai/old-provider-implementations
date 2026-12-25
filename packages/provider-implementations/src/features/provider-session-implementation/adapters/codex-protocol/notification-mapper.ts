@@ -44,7 +44,11 @@ export function nativeTurnError(params: Record<string, unknown>): string | undef
   const error = record(record(params.turn)?.error)
   return string(error?.message) ?? string(error?.additionalDetails) ?? undefined
 }
-/** Exact codexErrorInfo variants of app-server 0.162.0; the native message is never inspected. */
+/** Codex 0.162.0 shows a limited retry as `Reconnecting... 2/5`; no typed field tells it from an endless wait for the network. */
+function nativeRetry(params: Record<string, unknown>, message: string): { retry?: 'limited' | 'unlimited' } {
+  return params.willRetry === true ? { retry: /\s\d+\/\d+$/u.test(message) ? 'limited' : 'unlimited' } : {}
+}
+/** Exact codexErrorInfo variants of app-server 0.162.0; the native message never decides the reason. */
 export function nativeFailureReason(error: unknown): ProviderFailureReason {
   const info = record(error)?.codexErrorInfo
   if (info === 'unauthorized') {return 'auth'}
@@ -111,7 +115,7 @@ export class CodexNotificationMapper {
     }
     if (method === 'warning' || method === 'error') {
       const text = string(params.message) ?? string(record(params.error)?.message)
-      return text !== null ? [{ type: 'warning', source: 'codex', text, ...(method === 'error' ? { failureReason: nativeFailureReason(params.error) } : {}) }] : this.unsupported(method, params)
+      return text !== null ? [{ type: 'warning', source: 'codex', text, ...(method === 'error' ? { failureReason: nativeFailureReason(params.error), ...nativeRetry(params, text) } : {}) }] : this.unsupported(method, params)
     }
     return this.unsupported(method, params)
   }

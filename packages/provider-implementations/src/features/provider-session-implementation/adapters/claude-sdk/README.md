@@ -17,7 +17,7 @@ and session existence are checked by the reviewed algorithm; checkpoint bytes
 never enter runtime caller snapshots. `restoreSelection` lets a Host resume a
 conversation after changing its model or effort: it carries the earlier model,
 effort, configuration revision and attachment policy, and the checkpoint must match
-the current configuration under exactly those values. MCP servers, the API address
+the current configuration under exactly those values. MCP servers, the API route
 and the context size, including a `[1m]` model suffix, must also be unchanged.
 `runtimeMcpServer` names the one Host-owned HTTP server whose URL and headers rotate.
 Other environment values are not compared. See the
