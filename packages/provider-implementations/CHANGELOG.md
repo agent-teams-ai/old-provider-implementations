@@ -41,6 +41,12 @@ Compatibility:
   a new one.
 - An older archive refuses a Codex checkpoint that has the new field. Without
   `launchBinding` the checkpoint bytes do not change.
+- Codex checkpoints written with `launchBinding` also record `instructionFree`, a digest of
+  the configuration without `developerInstructions`. A checkpoint with it resumes under a
+  changed instruction text (for example a new member role) when everything else, including
+  the launch binding, is unchanged; the new text is sent with `thread/resume`. Older
+  checkpoints keep requiring identical instructions until the session writes a new one.
+  An older archive refuses a checkpoint that has the field.
 - A rotated token of a user MCP server, or a new order of servers or headers, counts as a
   change and refuses `restoreSelection`. This is the safe side: the conversation is not
   resumed on a connection that cannot be compared.
