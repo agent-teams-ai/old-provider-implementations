@@ -104,3 +104,33 @@ test('a Host-proven earlier selection resumes the same thread on a new model and
   Object.assign(same.config, { turnParams: { effort: 'low', summary: 'auto' }, launchBinding: 'TEST-launch' })
   await (await same.factory.open({ ...same.request, checkpointRef: 'TEST-selected' })).driver.close()
 })
+
+test('a changed developer instruction resumes the same thread, but nothing else may change with it', async t => {
+  const original = await context(t)
+  Object.assign(original.config, { launchBinding: 'TEST-launch', threadParams: { ...original.config.threadParams, developerInstructions: 'role A' } })
+  const first = await original.factory.open(original.request)
+  const saved = first.driver.checkpoint(); assert(saved.ok); await first.driver.close()
+  const reopen = async (change: object, instructions = 'role B', checkpoint: unknown = saved.value) => {
+    const c = await context(t); c.checkpoint(checkpoint)
+    Object.assign(c.config, { launchBinding: 'TEST-launch', threadParams: { ...c.config.threadParams, developerInstructions: instructions } }, change)
+    return { ...c, opening: () => c.factory.open({ ...c.request, checkpointRef: 'TEST-selected' }) }
+  }
+  const next = await reopen({}), resumed = await next.opening()
+  t.after(() => resumed.driver.close())
+  const resume = next.native.writes.find(frame => frame.method === 'thread/resume')?.params as Record<string, unknown>
+  assert.equal(resume.threadId, 'thread-1'); assert.equal(resume.developerInstructions, 'role B')
+  for (const change of [{ launchBinding: 'TEST-other-api' }, { accountBinding: 'other' }, { trustedBinding: 'other' },
+    { threadParams: { ...next.config.threadParams, cwd: '/other' } }, { threadParams: { ...next.config.threadParams, sandbox: 'danger-full-access' } }]) {
+    const refused = await reopen(change)
+    await assert.rejects(refused.opening(), /checkpoint-incompatible/); assert.equal(refused.native.writes.length, 0)
+  }
+  // Without the launch proof, or from a checkpoint written before the field, only identical instructions resume.
+  const { instructionFree: _free, ...older } = saved.value as Record<string, unknown>
+  await assert.rejects((await reopen({}, 'role B', older)).opening(), /checkpoint-incompatible/)
+  await (await (await reopen({}, 'role A', older)).opening()).driver.close()
+  const { launch: _launch, instructionFree: _free2, ...unproved } = saved.value as Record<string, unknown>
+  await assert.rejects((await reopen({}, 'role B', unproved)).opening(), /checkpoint-incompatible/)
+  const noLaunch = await context(t); noLaunch.checkpoint(saved.value)
+  Object.assign(noLaunch.config, { threadParams: { ...noLaunch.config.threadParams, developerInstructions: 'role B' } })
+  await assert.rejects(noLaunch.factory.open({ ...noLaunch.request, checkpointRef: 'TEST-selected' }), /checkpoint-incompatible/)
+})

@@ -141,17 +141,36 @@ export function launchCompatibility(config: CodexDriverConfig): string | undefin
   return config.launchBinding === undefined ? undefined : createHash('sha256').update(config.launchBinding).digest('hex')
 }
 
-/** Digest of this exact configuration under the Host-proven earlier selection, if one was supplied. */
-function restoreCompatibility(config: CodexDriverConfig): string | undefined {
+/** This configuration under the Host-proven earlier selection, if one was supplied. */
+function restoredConfig(config: CodexDriverConfig): CodexDriverConfig | undefined {
   const selection = config.restoreSelection
   if (!selection) { return undefined }
   // The digest keeps key order, so an earlier effort goes back to the position of the current one.
   const { effort: _effort, ...withoutEffort } = config.turnParams ?? {}
   const turnParams = selection.effort === undefined ? withoutEffort : { ...config.turnParams, effort: selection.effort }
-  return driverCompatibility({ ...config, configRevision: selection.configRevision,
+  return { ...config, configRevision: selection.configRevision,
     ...restoredAttachments(config.attachments, selection),
     threadParams: { ...config.threadParams, model: selection.model },
-    turnParams })
+    turnParams }
+}
+function restoreCompatibility(config: CodexDriverConfig): string | undefined {
+  const restored = restoredConfig(config)
+  return restored === undefined ? undefined : driverCompatibility(restored)
+}
+
+/**
+ * Everything driverCompatibility covers except the developer instructions, which the Host may
+ * rewrite between launches (a changed member role) and which `thread/resume` applies anew.
+ * Outside driverCompatibility, so existing checkpoint bytes do not change; it only travels
+ * together with `launch`, so it is never a weaker proof than the launch binding.
+ */
+export function instructionFreeCompatibility(config: CodexDriverConfig): string | undefined {
+  if (launchCompatibility(config) === undefined) { return undefined }
+  const { developerInstructions: _instructions, ...threadParams } = config.threadParams
+  return driverCompatibility({ ...config, threadParams })
+}
+function instructionFreeRestoreCompatibility(config: CodexDriverConfig): string | undefined {
+  return instructionFreeCompatibility(restoredConfig(config) ?? config)
 }
 
 export type CodexDriverCheckpoint = {
@@ -202,8 +221,9 @@ function checkpointItems(value: unknown, limits: Limits): readonly (readonly [st
 }
 function compatibleCheckpoint(checkpoint: Record<string, unknown>, config: CodexDriverConfig): boolean {
   if (checkpoint.compatibility === driverCompatibility(config)) {return true}
-  return config.restoreSelection !== undefined && typeof checkpoint.launch === 'string' && checkpoint.launch === launchCompatibility(config)
-    && checkpoint.compatibility === restoreCompatibility(config)
+  if (typeof checkpoint.launch !== 'string' || checkpoint.launch !== launchCompatibility(config)) {return false}
+  if (typeof checkpoint.instructionFree === 'string' && checkpoint.instructionFree === instructionFreeRestoreCompatibility(config)) {return true}
+  return config.restoreSelection !== undefined && checkpoint.compatibility === restoreCompatibility(config)
 }
 export function selectedDriverCheckpoint(value: unknown, config: CodexDriverConfig): CodexDriverCheckpoint {
   try {
@@ -211,7 +231,8 @@ export function selectedDriverCheckpoint(value: unknown, config: CodexDriverConf
     if (!checkpoint || checkpoint.version !== 2 || checkpoint.engine !== 'codex-app-server' || typeof checkpoint.nativeThreadId !== 'string'
       || checkpoint.nativeThreadId.length === 0 || Buffer.byteLength(checkpoint.nativeThreadId) > 4096 || !compatibleCheckpoint(checkpoint, config)
       || typeof checkpoint.legacyItemsExhausted !== 'boolean' || (checkpoint.launch !== undefined && typeof checkpoint.launch !== 'string')
-      || Object.keys(checkpoint).filter(key => key !== 'launch').toSorted().join(',') !== 'compatibility,engine,itemOwners,legacyItemsExhausted,nativeThreadId,version') {throw new Error('invalid')}
+      || (checkpoint.instructionFree !== undefined && typeof checkpoint.instructionFree !== 'string')
+      || Object.keys(checkpoint).filter(key => key !== 'launch' && key !== 'instructionFree').toSorted().join(',') !== 'compatibility,engine,itemOwners,legacyItemsExhausted,nativeThreadId,version') {throw new Error('invalid')}
     return { nativeThreadId: checkpoint.nativeThreadId, itemOwners: checkpointItems(checkpoint.itemOwners, config.limits), legacyItemsExhausted: checkpoint.legacyItemsExhausted }
   } catch { throw new Error('codex.driver.checkpoint-incompatible') }
 }
