@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { createOpenCodeV2ExecutionTransport, createOpenCodeV2OwnedSessionClient,
   readOpenCodeV2CheckpointSessionId } from '../../../../src/opencode.ts'
 import { checkDriverCheckpoint, driverCompatibility } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/v2-driver-config.ts'
+import { projectOpenCodeV2Model } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/v2-owned-catalog.ts'
 import type { OpenCodeV2DriverConfig } from '../../../../src/features/provider-session-implementation/adapters/opencode-protocol/v2-driver-config.ts'
 import type { OpenCodeV2TransportConfig } from '../../../../src/opencode.ts'
 
@@ -175,11 +176,25 @@ test('owned native catalog preserves native selection and drops provider credent
       provider: { id: 'TEST-provider', name: 'TEST Provider', activation: 'auto' },
       defaultModel: { providerId: 'TEST-provider', modelId: 'TEST-model' },
       models: [{ id: 'TEST-model', name: 'TEST Model', enabled: true, contextTokens: 8192,
-        outputTokens: 512, supportsTools: true, inputModalities: ['text', 'image'], variants: ['high'] }],
+        outputTokens: 512, supportsTools: true, inputModalities: ['text', 'image'], variants: ['high'], free: null }],
     })
     assert.deepEqual(requests, ['/api/model', '/api/provider', '/api/model/default'])
     assert.equal(JSON.stringify(catalog).includes('TEST-secret'), false)
   } finally { await client.dispose() }
+})
+
+test('native catalog reports free only when every complete pricing tier is zero', () => {
+  const base = { id: 'TEST-model', name: 'TEST model', enabled: true,
+    limit: { context: 8192, output: 512 }, capabilities: { tools: true, input: ['text'] }, variants: [] }
+  const free = { input: 0, output: 0, cache: { read: 0, write: 0 } }
+  const paid = { ...free, output: 0.1 }
+  for (const [cost, expected] of [
+    [[free], true], [[free, { ...free }], true], [[paid], false], [[free, paid], false],
+    [[{ ...free, cache: { read: 0.001, write: 0 } }], false],
+    [undefined, null], [[], null], [[{ ...free, cache: { read: 0 } }], null],
+    [[{ ...free, input: -1 }], null], [[{ ...free, output: Infinity }], null],
+    [[free, { ...paid, input: 'unknown' }], null],
+  ] as const) assert.equal(projectOpenCodeV2Model({ ...base, cost }).free, expected)
 })
 
 test('owned catalog rejects foreign locations, duplicates and malformed model metadata', async () => {
@@ -210,6 +225,7 @@ test('owned directory reads one native inventory for all providers and exports n
     settings: { apiKey: 'TEST-secret' }, headers: { Authorization: 'TEST-secret' } }))
   const models = providers.map(row => ({ id: 'TEST-model', providerID: row.id, name: row.id, enabled: true,
     limit: { context: 8192, output: 512 }, capabilities: { tools: true, input: ['text'] },
+    cost: [{ input: 0, output: row.id === 'TEST-one' ? 0 : 1, cache: { read: 0, write: 0 } }],
     variants: [{ id: 'high', settings: { secret: 'TEST-secret' } }] }))
   const integrations = providers.map(row => ({ id: row.id, name: row.name, methods: [{ type: 'key' }],
     connections: [{ id: 'cred_TESTprivate', label: 'TEST-secret' }] }))
@@ -232,6 +248,7 @@ test('owned directory reads one native inventory for all providers and exports n
         const directory = await client.readDirectory()
         assert.deepEqual(directory.providers.map(row => row.id), ['TEST-one', 'TEST-two'])
         assert.deepEqual(directory.models.map(row => row.providerId), ['TEST-one', 'TEST-two'])
+        assert.deepEqual(directory.models.map(row => row.free), [true, false])
         assert.deepEqual(directory.models.map(row => row.variants), [['high'], ['high']])
         assert.deepEqual(directory.integrations, providers.map(row => ({ id: row.id, name: row.name, plainKey: true })))
         assert.equal(JSON.stringify(directory).includes('TEST-secret'), false)

@@ -6,7 +6,7 @@ export interface OpenCodeV2NativeCatalog {
   defaultModel: { providerId: string; modelId: string } | null
   models: { id: string; name: string; enabled: boolean; contextTokens: number | null;
     outputTokens: number | null; supportsTools: boolean; inputModalities: readonly string[];
-    variants: readonly string[] }[]
+    variants: readonly string[]; free: boolean | null }[]
 }
 export function catalogText(value: unknown): string {
   executionAssert(typeof value === 'string' && value.length > 0 && value.length <= 2048 && !/[\x00-\x1f\x7f]/.test(value),
@@ -15,6 +15,19 @@ export function catalogText(value: unknown): string {
 }
 const text = catalogText
 const positive = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
+
+/** Unknown or malformed pricing cannot establish that a model is free. */
+function freeModel(cost: unknown): boolean | null {
+  if (!Array.isArray(cost) || cost.length === 0 || cost.length > 256) return null
+  const prices: number[] = []
+  for (const raw of cost) {
+    const tier = record(raw), cache = record(tier?.cache)
+    const values = [tier?.input, tier?.output, cache?.read, cache?.write]
+    if (!values.every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)) return null
+    prices.push(...values as number[])
+  }
+  return prices.every(value => value === 0)
+}
 
 export async function readOpenCodeV2CatalogData(
   fetcher: (url: string) => Promise<Response>, endpoint: string, directory: string,
@@ -62,7 +75,7 @@ export function projectOpenCodeV2Model(model: Record<string, unknown>): OpenCode
   return { id, name: text(model.name), enabled: model.enabled,
     contextTokens: positive(limits.context), outputTokens: positive(limits.output),
     supportsTools: capabilities.tools,
-    inputModalities: (capabilities.input as unknown[]).map(text), variants }
+    inputModalities: (capabilities.input as unknown[]).map(text), variants, free: freeModel(model.cost) }
 }
 
 /** Native inventory only. Never returns provider settings, headers, auth values or native paths. */
